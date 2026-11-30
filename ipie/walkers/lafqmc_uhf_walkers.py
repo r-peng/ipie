@@ -247,14 +247,14 @@ class UHFWalkers(BaseWalkers):
         weights = [to_host(self.weight)] + ([None] * (SIZE-1))
         for r in range(1,SIZE):
             phi[r],weights[r] = comm.recv(source=r)
-        with h5py.File(f'{dirname}/walkers.hdf5','w') as f:
-            f.create_dataset('phi',data=np.concatenate(phi,axis=0))
-            f.create_dataset('weights',data=np.concatenate(weights,axis=0))
+        np.savez_compressed(f'{dirname}/walkers.npz',
+                phi=np.concatenate(phi,axis=0),
+                weights=np.concatenate(weights,axis=0))
     
     def load(self,comm,dirname):
-        with h5py.File(f'{dirname}/walkers.hdf5','r') as f:
-            phi = f['phi'][:]
-            weights = f['weights'][:]
+        data = np.load(f'{dirname}/walkers.npz')
+        phi = data['phi']
+        weights = data['weights']
         RANK,SIZE = comm.rank,comm.size
     
         nw = weights.size

@@ -546,9 +546,12 @@ class QCSOR(SumOfRotationBase):
             print('cholesky bands =',ell)
             print('shift =',c)
         ell -= c[:,None]
+        mins = ell[:,0]
+        maxs = ell[:,-1]
         if iprint>0:
-            print('shifted min =',ell[:,0])
-            print('shifted max =',ell[:,-1])
+            print('shifted min =',mins)
+            print('shifted max =',maxs)
+        facs = np.amax(np.fabs(np.stack([mins,maxs],axis=0)),axis=0)
 
         n = h1e.shape[0]
         N = sum(nelec)
@@ -568,8 +571,8 @@ class QCSOR(SumOfRotationBase):
         else:
             h_t = h_t - mu[0]*np.eye(n), h_t - mu[1]*np.eye(n)
         if fname is not None:
-            np.savez_compressed(fname,h1e_eff=h_t,chol=Lp,eri=eri_new,dt1=dt1,dt2=dt2,E0=self.E0)
-        return h_t,Lp
+            np.savez_compressed(fname,h1e_eff=h_t,chol=Lp,eri=eri_new,dt1=dt1,dt2=dt2,E0=self.E0,facs=facs)
+        return h_t,Lp,facs
 
     def load_shift(self,fname):
         data = np.load(fname+'.npz')
@@ -578,7 +581,8 @@ class QCSOR(SumOfRotationBase):
         dt1 = data['dt1']
         dt2 = data['dt2']
         self.E0 = data['E0']
-        return h1e_eff,chol,dt1,dt2
+        facs = data['facs']
+        return h1e_eff,chol,dt1,dt2,facs
 
     @classmethod
     def initialize_cholesky(cls,eri,cmax=None):
@@ -588,6 +592,124 @@ class QCSOR(SumOfRotationBase):
         if cmax is None:
             cmax = nbasis**2
         return modified_cholesky(M, cmax=cmax).reshape(-1, nbasis, nbasis)
+
+
+    @staticmethod
+    def fixed_gauge_commutator_loss(h1e, chol, nelecs, dt1, dt2, *, shift=True, thresh=None):
+        """Compute commutator losses for the fixed-gauge Cholesky decomposition.
+
+        Reproduces the channels of the legacy QCSOR construction:
+
+            ham.make_shift(...)  # optional
+            ham.decompose_h2(...)
+            ham.decompose_h1(...)
+            ham.parse_decomposition(...)
+
+        Assumes the default 'coefficient' channel convention and the
+        sector policy selected from nelecs (in particular ab_only for
+        (1,1)).
+
+        Parameters
+        ----------
+        h1e : ndarray (n, n)
+            Original bare one-body Hamiltonian.
+        chol : ndarray (r, n, n)
+            Original, unshifted Cholesky factors in the desired fixed gauge.
+        nelecs : tuple
+            (N_up, N_down).
+        dt1, dt2 : float
+            One-body and two-body decomposition parameters.
+        shift : bool
+            Reproduce QCSOR.make_shift() when True.
+        thresh : float or None
+            Apply the same channel truncation as legacy QCSOR.
+            None retains all channels.
+
+        Returns
+        -------
+        CommutatorLoss
+            Raw, normalized weighted, and unnormalized weighted losses.
+        """
+        from dataclasses import replace
+
+        from ipie.hamiltonians.optimize_cholesky.problem import (
+            prepare_problem,
+            build_gauge_state,
+        )
+        from ipie.hamiltonians.optimize_cholesky.channels import (
+            build_fixed_decomposition,
+            with_channels,
+        )
+        from ipie.hamiltonians.optimize_cholesky.shift import optimal_shift
+        from ipie.hamiltonians.optimize_cholesky.loss import commutator_loss
+
+        chol = np.asarray(chol, dtype=np.float64)
+        h1e = np.asarray(h1e, dtype=np.float64)
+        n = h1e.shape[0]
+
+        # 1. Reproduce the Cholesky shift in QCSOR.make_shift().
+        if shift:
+            _, c = compute_cholesky_shift(chol)
+            chol_used = chol - c[:, None, None] * np.eye(n)
+
+            # Bare one-body matrix for the shifted factors.
+            h_bare = h1e + (sum(nelecs) - 1) * np.einsum("g,gpq->pq", c, chol_used)
+        else:
+            chol_used = chol
+            h_bare = h1e
+
+        # 2. Build the exact shifted-factor problem.
+        eri_used = np.einsum("gpr,gqs->prqs", chol_used, chol_used)
+        problem = prepare_problem(h_bare, eri_used, chol_used, nelec=nelecs)
+        gauge = build_gauge_state(problem.data)
+
+        # 3. Fixed partitions t=0 reproduce legacy coefficient amplitudes.
+        dec = build_fixed_decomposition(problem, gauge, dt1, dt2, t=0.0,partition="balanced_log")
+
+        # 4. Reproduce compute_h1e_shift() used by make_shift().
+        if shift:
+            mu = optimal_shift(dec, loss_kind="weighted")
+            dec = build_fixed_decomposition(problem, gauge, dt1, dt2, t=0.0, partition="balanced_log", shift=mu)
+
+        # 5. Optionally apply the legacy truncation threshold.
+        if thresh is not None:
+            if not np.isfinite(thresh) or thresh < 0:
+                raise ValueError("thresh must be nonnegative or None")
+
+            one = dec.one_body.table
+            two = dec.two_body.table
+
+            # One-body: discard |epsilon - mu| < thresh.
+            eps = dec.one_body.mode_eigenvalues[one.spin, one.mode]
+            mu1 = np.asarray(dec.shift)
+            keep1 = np.abs(eps - mu1[one.spin]) >= thresh
+
+            # Two-body: discard |ell_alpha * ell_beta| < thresh.
+            ell = dec.two_body.gauge.eigenvalues
+            W = (ell[two.bix, two.modes[:, 0]] * ell[two.bix, two.modes[:, 1]])
+            keep2 = np.abs(W) >= thresh
+
+            # The loss routines accept non-canonical channel tables.
+            dec = with_channels(
+                dec,
+                one_body=replace(
+                    one,
+                    spin=one.spin[keep1],
+                    mode=one.mode[keep1],
+                    d=one.d[keep1],
+                    a=one.a[keep1],
+                ),
+                two_body=replace(
+                    two,
+                    bix=two.bix[keep2],
+                    spins=two.spins[keep2],
+                    modes=two.modes[keep2],
+                    d=two.d[keep2],
+                    a=two.a[keep2],
+                ),
+            )
+
+        return commutator_loss(dec)
 
     @classmethod
     def optimize_from_cholesky(cls,h1e,chol,nelecs,dt1,dt2,source,*,
@@ -874,8 +996,8 @@ class QCSOR(SumOfRotationBase):
                 grouped = pack_cholesky(fname)
 
         #a = 1./np.sqrt(dt)
-        #if isinstance(dt,float):
-        #    dt = dt*np.ones(len(grouped))
+        if isinstance(dt,float):
+            dt = dt*np.ones(len(grouped))
         for i,result in enumerate(grouped):
             X = result['X']
             W = result['W']
@@ -900,12 +1022,12 @@ class QCSOR(SumOfRotationBase):
                 v0 = np.tile(v0[None,:],(2,1))
 
             if self.decomp_type!='aa_only':
-                sg.decompose_hubbard(bix,dt,uniform=uniform,thresh=self.thresh)
+                sg.decompose_hubbard(bix,dt[i],uniform=uniform,thresh=self.thresh)
 
             if self.decomp_type=='aa_only':
-                sg.decompose_aa_only(bix,dt,uniform=uniform,thresh=self.thresh)
+                sg.decompose_aa_only(bix,dt[i],uniform=uniform,thresh=self.thresh)
             elif self.decomp_type=='ab_only':
-                sg.decompose_ab_only(bix,dt,uniform=uniform,thresh=self.thresh)
+                sg.decompose_ab_only(bix,dt[i],uniform=uniform,thresh=self.thresh)
             else:
-                sg.decompose_full_2body(bix,dt,uniform=uniform,thresh=self.thresh)
+                sg.decompose_full_2body(bix,dt[i],uniform=uniform,thresh=self.thresh)
             self.v0 += np.einsum('sp,xp,yp->sxy',v0,X,X) 
