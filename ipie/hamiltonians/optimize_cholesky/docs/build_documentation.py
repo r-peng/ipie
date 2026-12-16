@@ -41,7 +41,9 @@ from reportlab.platypus.tableofcontents import TableOfContents
 PAGE = letter
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUTPUT = os.path.join(HERE, "optimize_cholesky_documentation.pdf")
-EDITION = "ipie, branch lafqmc_thc, refactoring steps 1–7 and Cholesky-shift steps 8–14 · 23 November 2026"
+EDITION = ("ipie, branch lafqmc_chol_force_bias: refactoring steps 1–7, Cholesky-shift steps 8–14, per-factor "
+           "τ<sub>2</sub> with the unit scale and its choice at load (steps 15–17) and the sor_base rewrite of "
+           "the force-bias roadmap (FB1–FB9) · 16 December 2026")
 
 # --------------------------------------------------------------------------- fonts and styles
 
@@ -235,7 +237,7 @@ def data_flow():
     middle = (top + bottom)/2
     box(xs[3], middle, "inner solve", ["partitions.py: t (and mu_1)", "per trial gauge and shift"], colors.white,
         dashed=True)
-    box(xs[3], bottom, "save_decomposition", ["io.py, format 3", "arrays from the tables"], shaded)
+    box(xs[3], bottom, "save_decomposition", ["io.py, format 4", "arrays from the tables"], shaded)
     box(xs[2], bottom, "decomposition.h5", ["HDF5 file", "arrays, no pickles"], colors.white)
     box(xs[1], bottom, "QCSOR.from_file", ["sor_base.py", "outside this package"], colors.white)
     box(xs[0], bottom, "LAFQMC", ["walkers, trial,", "qmc/lafqmc.py"], colors.white)
@@ -344,7 +346,7 @@ def overview():
         callout("At a glance", [
             f"Import from the submodules, e.g. {c('from ipie.hamiltonians.optimize_cholesky.gradients import GaugeEvaluator')}. "
             f"The directory has no {c('__init__.py')}.",
-            f"The default objective is the weighted loss ({c('loss_kind=\"weighted\"')}) everywhere.",
+            f"The default objective is the weighted loss everywhere; τ<sub>2</sub> defaults to None (Section 2.4).",
             f"All inner-solver settings travel in one {c('InnerOptions')} object.",
             f"{c('QCSOR.optimize_from_cholesky')} optimizes a tied Cholesky shift by default; the library "
             f"functions use none unless asked, so their results match the earlier code.",
@@ -396,7 +398,9 @@ def decomposition():
         ["two_branch", "the source's own spins, with signs + and −", "1/(2τ<sub>2</sub>)"],
         ["spin_quartet", "(↑↑, +), (↑↓, −), (↓↑, −), (↓↓, +)", "1/τ<sub>2</sub>"],
     ], [1.5, 4, 2])
-    out += [P(f"Hybrid diagonal sources (α = β) are two-branch; off-diagonal ones are quartets. A channel (one row "
+    out += [P(f"τ<sub>2</sub> is one number or one value per rotated factor; a channel of factor γ uses "
+              "τ<sub>2,γ</sub> (Section 2.4)."),
+            P(f"Hybrid diagonal sources (α = β) are two-branch; off-diagonal ones are quartets. A channel (one row "
               f"of the {c('ChannelTable')}; {c('Channel')} as a record) stores bix, spins, a_i, modes and the signed "
               "amplitudes d. Its propagator in spin block s is the product of the rank-one factors I + d x "
               "x<super>T</super> of its legs in that spin, with x the mode's eigenvector. Zero couplings are kept "
@@ -422,6 +426,24 @@ def decomposition():
           "−λ<sub>Rσ′</sub> κ<sub>R</sub> e<super>−t</super> with κ<sub>L</sub>κ<sub>R</sub> = τ<sub>2</sub>, so "
           "one t still serves a whole quartet. anchored_log takes κ = √τ<sub>2</sub>; balanced_log scales each "
           "leg by g = |λ| for a one-spin leg and by the RMS over its two spins for a quartet leg."),
+        P("<b>Per-factor τ<sub>2</sub>.</b> Everywhere τ<sub>2</sub> is accepted it may be an (r,) array, one "
+          "value per rotated factor slot: factor γ's channels then have weights (branch factor)/τ<sub>2,γ</sub> "
+          "and |d<sub>L</sub>d<sub>R</sub>| = |W| τ<sub>2,γ</sub>, and its partition intervals use "
+          "τ<sub>2,γ</sub>. The values stay with the slots while the gauge moves. An array with equal entries is "
+          f"stored as a float and runs the scalar arithmetic bit for bit; {c('two_body.factor_tau2')} always "
+          f"gives the (r,) form. {c('optimizers.band_tau2(problem, c, O, mu)')} sets "
+          "τ<sub>2,γ</sub> = c<super>2</super>/B<sub>γ</sub><super>2</super>, with B<sub>γ</sub> the largest "
+          "|λ| of factor γ, so that every factor's largest kick at t = 0 is c."),
+        P("<b>Unit scale (τ<sub>2</sub> = None).</b> Since L<sub>w</sub> does not depend on τ<sub>2</sub> "
+          f"(Section 2.8), {c('tau2=None')}, the default of {c('GaugeEvaluator')}, the builders and the wrapper, "
+          "builds and optimizes without one: τ<sub>2</sub> = 1 internally, the amplitudes are "
+          "d/√τ<sub>2,γ</sub> of any physical τ<sub>2</sub> at the same t, there is no amplitude box (|d| may "
+          "exceed 1), and t is capped at |t| ≤ max_abs_t, default 1 (30 with a physical τ<sub>2</sub>). The "
+          "cap bounds every factor's largest unit-scale kick by e<super>max_abs_t</super> B<sub>γ</sub> "
+          "(√2 times that for split shifts), so the τ<sub>2</sub> chosen at load cannot be forced arbitrarily "
+          "small. Only the weighted loss is allowed. A physical τ<sub>2</sub> is applied when the file is "
+          f"loaded, {c('QCSOR.from_file(path, tau2=...)')}, or chosen there from the kicks with "
+          f"{c('max_amplitude=c')} (Section 5.2)."),
     ]
     out += H2("2.5 One-body channels and the shift")
     out += [P("The one-body matrix is diagonalized once per gauge, Σ<sub>k</sub> ε<sub>k</sub> x<sub>k</sub>"
@@ -472,7 +494,11 @@ def decomposition():
         P("with the squared norms of the two spin blocks added. Channels on the same factor share a basis and "
           "commute. Because the commutator is bilinear, L<sub>w</sub> is L<sub>raw</sub> on blocks scaled by "
           "√a<sub>i</sub>, so both objectives share every kernel, profile and gradient. At fixed t, τ<sub>2</sub> "
-          f"drops out of L<sub>w</sub>. {c('loss_kind=\"weighted\"')} is the default throughout the package."),
+          "drops out of L<sub>w</sub>, also when it differs between factors (each channel's a d<super>2</super> "
+          "is free of it), and so does the weighted one-body shift: τ<sub>2</sub> reaches the weighted "
+          "optimization only through the partition intervals. L<sub>raw</sub> is affine in each "
+          "τ<sub>2,γ</sub> and scales as τ<sub>2,γ</sub>τ<sub>2,η</sub> for pairs of factors γ, η. "
+          f"{c('loss_kind=\"weighted\"')} is the default throughout the package."),
     ]
     out += H2("2.9 Evaluating the loss in mode space")
     out += [
@@ -500,8 +526,8 @@ def decomposition():
         [c("OneBodyTable"), "spin, mode, d, a", f"{c('one_body.channels')}, a sequence of OneBodyChannel"],
         [c("PartitionProfiles"), "t, C, left_term, right_term", "the inner result's coefficients"],
         [c("TwoBodyDecomposition"), "gauge, sources, t, amplitudes (sources, 2), or (sources, 2, 2) when split; "
-                                    "cholesky_shift (r, 2) or None", "split, spin_eigenvalues, map_eigenvalues, "
-                                                                      "leg_amplitudes"],
+                                    "cholesky_shift (r, 2) or None; tau2, a float or (r,)",
+         "split, spin_eigenvalues, map_eigenvalues, leg_amplitudes, factor_tau2, uniform_tau2"],
         [c("OneBodyDecomposition"), "X (n, n), or (2, n, n) per spin; eigenvalues; table; shift; cholesky_shift",
          "split, spin_X(s), mode_eigenvalues"],
     ], [2.4, 4.2, 2.4])
@@ -523,7 +549,8 @@ def optimization():
         P(f"stored as {c('PartitionCoefficients')} (all sources at once: {c('PartitionProfiles')}). Its minimizer "
           "is t* = ¼ ln(B/A), clipped to the source's feasible interval. The interval comes from the amplitude "
           "limit ρ (default (1 − 10<super>−8</super>) × amplitude_bound) and the cap |t| ≤ max_abs_t (default "
-          "30); with split shifts each leg is bounded by its larger spin amplitude."),
+          "30); with split shifts each leg is bounded by its larger spin amplitude. At unit scale there is no ρ "
+          "and the interval is [−max_abs_t, max_abs_t], default [−1, 1]."),
         P(f"Given the loads of every other basis the loss is affine in one factor's loads, so all sources of one "
           f"factor decouple. {c('optimize_partitions')} therefore updates one factor at a time, every source of "
           "that factor in one block step, which gives the same iterates as a source-by-source Gauss–Seidel "
@@ -652,11 +679,12 @@ def layout():
         [c("gradients.py"), "Batched pullbacks, fixed / fixed-z / relaxed gauge and shift gradients, regularity "
                             "checks, the evaluator",
          "GaugeEvaluator, relaxed_gauge_gradient, check_gauge_regularity, check_gauge_direction"],
-        [c("optimizers.py"), "Outer objective over (θ, μ/s), solver-neutral parent, L-BFGS, GDM placeholder",
+        [c("optimizers.py"), "Outer objective over (θ, μ/s), solver-neutral parent, L-BFGS, GDM placeholder; "
+                             "factor bands",
          "optimize_gauge, ExponentialGaugeObjective, LBFGSOptimizer, median_cholesky_shift, "
-         "cholesky_shift_scale"],
-        [c("io.py"), "Saving results in the layout QCSOR reads (format 3)", "save_decomposition"],
-        [c("tests/"), "281 tests over 20 modules, the shared tolerance and the frozen reference (Section 9)", ""],
+         "cholesky_shift_scale, band_tau2"],
+        [c("io.py"), "Saving results in the layout QCSOR reads (format 4)", "save_decomposition"],
+        [c("tests/"), "336 tests over 23 modules, the shared tolerance and the frozen reference (Section 9)", ""],
         [c("docs/"), "This document and its source, build_documentation.py", ""],
     ], [1.6, 3.6, 4])
     out += [callout("Imports", [
@@ -707,11 +735,29 @@ save_decomposition("decomposition.h5", result, overwrite=True)
           "stops cleanly.")]
     out += H2("5.2 Load it for LAFQMC")
     out += [code('''
-from ipie.hamiltonians.sor_base import QCSOR
+from ipie.hamiltonians.sor_base import QCSOR, suggest_tau2
 
 ham = QCSOR.from_file("decomposition.h5", nelec=(2, 1), thresh=None)   # thresh=None: no truncation
 Lambda = ham.denom + ham.mu @ (2, 1) + ham.cholesky_energy           # sum_i a_i U_i = Lambda I - H
+ham = QCSOR.from_file("unit_scale.h5", tau2=tau2)    # a unit-scale file needs tau2 (scalar or (r,))
+ham = QCSOR.from_file("unit_scale.h5", max_amplitude=0.5)   # or chooses it: largest |d| per factor = 0.5
+report = suggest_tau2("unit_scale.h5", 0.5)    # the same tau2 with M, B and the weights, without loading
 '''),
+        P(f"{c('tau2=')} applies a two-body scale on load: every two-body term of factor γ becomes a·"
+          "τ<sub>2,γ</sub><super>stored</super>/τ<sub>2,γ</sub> and d·(τ<sub>2,γ</sub>/τ<sub>2,γ</sub>"
+          "<super>stored</super>)<super>½</super>, which is exact (the same t). Every kept |d| must stay below 1; "
+          "the error names the factor and the largest τ<sub>2</sub> it allows. A unit-scale file (saved from a "
+          f"run with τ<sub>2</sub> = None) raises without {c('tau2=')} or {c('max_amplitude=')}; a physical file "
+          f"loads as stored. {c('ham.tau2')} records the (r,) values loaded."),
+        P(f"<b>Choosing τ<sub>2</sub>.</b> {c('max_amplitude=c')} (0 &lt; c &lt; 1, exclusive with {c('tau2=')}) "
+          "sets τ<sub>2,γ</sub> = c<super>2</super>/M<sub>γ</sub><super>2</super>, M<sub>γ</sub> the largest "
+          "unit-scale kick |d|/(τ<sub>2,γ</sub><super>stored</super>)<super>½</super> among factor γ's kept "
+          f"two-body terms, so each factor's largest |d| is c. {c('per_factor=False')} uses one "
+          "τ<sub>2</sub> = c<super>2</super>/max M<super>2</super> (two-body Λ 3.8–9.4× the per-factor one on "
+          "LiH/STO-3G, H4/6-31G and H2/cc-pVDZ). A factor without a kept kick gets the largest τ<sub>2</sub> of "
+          f"the others; τ<sub>1</sub> is unchanged. {c('suggest_tau2(path, c, per_factor=True, thresh=1e-6)')} "
+          "returns the same τ<sub>2</sub> without loading, with M<sub>γ</sub>, the band B<sub>γ</sub> = "
+          "max|λ<sub>γ</sub>| and the weight sums; iprint=1 prints them on load."),
         P("from_file defaults to thresh=1e-6, which drops one-body terms with |ε − μ| &lt; 10<super>−6</super> and "
           "two-body channels with |λ<sub>a</sub>λ<sub>b</sub>| &lt; 10<super>−6</super> (each channel's own leg "
           "spins; |ℓ<sub>a</sub>ℓ<sub>b</sub>| without a shift). The walk then uses H minus the dropped terms, "
@@ -720,7 +766,7 @@ Lambda = ham.denom + ham.mu @ (2, 1) + ham.cholesky_energy           # sum_i a_i
           "shift loads only on its own sector."),
         P(f"The energy integrals ({c('ham.h1')}, v0 and the factor integrals W = ℓℓ<super>T</super>) are always "
           f"the physical, unshifted ones, so {c('ham.E0')} = 0 and the walker local energy is exact; "
-          f"{c('ham.h1')} has shape (2, n, n), one copy per spin, as decompose_h1 produces. The shift enters only "
+          f"{c('ham.h1')} has shape (2, n, n), one copy per spin, as QCSOR.from_cholesky produces. The shift enters only "
           f"through the channels and Λ. {c('ham.cholesky_shift')} and {c('ham.cholesky_energy')} are set on "
           "load. Amplitudes at their limits load with either threshold.")]
     out += H2("5.3 The sor_base wrapper")
@@ -729,16 +775,25 @@ Lambda = ham.denom + ham.mu @ (2, 1) + ham.cholesky_energy           # sum_i a_i
               "All options are keyword-only; an unknown name raises TypeError, and invalid values fail before any "
               "numerical work."),
             code('''
-QCSOR.optimize_from_cholesky(h1e, chol, nelecs, dt1, dt2, source, *,
+QCSOR.optimize_from_cholesky(h1e, chol, nelecs, dt1, dt2=None, source=None, *,
     theta=0.1, seed=None, partition="balanced_log", loss_kind="weighted",
     maxiter=None, verbosity=None, gradient_atol=None, gradient_rtol=None,     # outer
     maxsweep=None, inner_atol=None, inner_rtol=None,                          # inner
-    amplitude_limit=None, one_body_limit=None,                                # inner
+    amplitude_limit=None, one_body_limit=None, max_abs_t=None,                # inner
     options=None, inner_options=None,
     cholesky_shift=None, optimize_cholesky_shift="tied",                      # Cholesky shift
+    max_amplitude=None,                                                       # dt2="band"
     drop_identity=False, overwrite=False, metadata=None)
 ''')]
     out += table(["Keyword", "Default", "Meaning"], [
+        ["source", "required", "The output file. Positional calls (…, dt1, dt2, source) still work"],
+        ["dt2", "None", "τ<sub>2</sub>. None: unit scale (Section 2.4), weighted loss only, the file is saved at "
+                        "unit scale and loaded with from_file(tau2=). Otherwise a number, an (r,) array per "
+                        "rotated factor slot, or "
+                                         "\"band\": τ<sub>2,γ</sub> = max_amplitude<super>2</super>/"
+                                         "B<sub>γ</sub><super>2</super> at the starting gauge and Cholesky shift "
+                                         "(Section 2.4)"],
+        ["max_amplitude", "None", "Required with dt2=\"band\" (0 &lt; c &lt; 1), not allowed otherwise"],
         ["theta, seed", "0.1, None", "Scale of the uniform random starting angles in [−θ, θ]; seed uses "
                                      "np.random.RandomState(seed), None the global np.random state"],
         ["partition, loss_kind", "\"balanced_log\", \"weighted\"", "Amplitude map and objective"],
@@ -748,7 +803,9 @@ QCSOR.optimize_from_cholesky(h1e, chol, nelecs, dt1, dt2, source, *,
         ["inner_options", "InnerOptions(optimize_shift=True)", "Inner base options"],
         ["maxsweep, inner_atol, inner_rtol", "500, 1e-11, 1e-9", "Override max_sweeps, gradient_atol, "
                                                                  "gradient_rtol when not None"],
-        ["amplitude_limit, one_body_limit", "None (1 − 1e-8 each)", "Override the inner limits when not None"],
+        ["amplitude_limit, one_body_limit", "None (1 − 1e-8 each)", "Override the inner limits when not None; "
+                                                                    "amplitude_limit needs a physical dt2"],
+        ["max_abs_t", "None (1 at unit scale, else 30)", "Overrides the cap |t| ≤ max_abs_t"],
         ["optimize_cholesky_shift", "\"tied\"", "Optimize the shift with the gauge: \"tied\", \"split\" (no better "
                                                 "in Section 3.5, and costlier), or False to hold it fixed. Needs "
                                                 "nelecs; pass False without them"],
@@ -759,9 +816,11 @@ QCSOR.optimize_from_cholesky(h1e, chol, nelecs, dt1, dt2, source, *,
     ], [2.6, 2.6, 4.2])
     out += [P("With the default shift the saved file is exact only on the nelecs sector, and Λ includes "
               "E<sub>c</sub>. The inner defaults keep the relaxed-gradient error (about 5–30 times the final inner "
-              f"residual) well below the outer stopping threshold. {c('QCSOR.make_shift')}, the older one-shot "
-              "median preprocessing that returns a shifted (h′, L′) and adds to E0, is a separate route and "
-              "unchanged.")]
+              "residual) well below the outer stopping threshold. The older one-shot median preprocessing "
+              "(make_shift) is "
+              + c("QCSOR.from_cholesky(..., cholesky_shift='median', one_body_shift='optimal')")
+              + " since the sor_base rewrite; its constants go to Λ, not to E0. τ<sub>2</sub> may be per factor "
+              "there: the optimal μ does not depend on it.")]
     out += H2("5.4 A fixed-gauge reference decomposition")
     out += [code('''
 from ipie.hamiltonians.optimize_cholesky.problem import build_gauge_state
@@ -803,10 +862,12 @@ def options_reference():
     out += [P("All option records are frozen dataclasses that validate their values on construction.")]
     out += H2("6.1 GaugeEvaluator(problem, *, …)")
     out += table(["Argument", "Default", "Meaning"], [
-        ["tau1, tau2", "required", "One- and two-body scales; weights are 1/τ<sub>1</sub>, 1/τ<sub>2</sub> and "
-                                   "1/(2τ<sub>2</sub>)"],
+        ["tau1", "required", "One-body scale; one-body weights are 1/τ<sub>1</sub>"],
+        ["tau2", "None", "Two-body scale; weights 1/τ<sub>2</sub> and 1/(2τ<sub>2</sub>). A number, (r,) per "
+                         "rotated factor, or None for unit scale (weighted loss only); with_tau2(tau2) returns a "
+                         "configured copy"],
         ["partition", "\"balanced_log\"", "Amplitude map: \"balanced_log\" or \"anchored_log\""],
-        ["amplitude_bound", "1.0", "Open bound on |d| for two-body amplitudes (≤ 1)"],
+        ["amplitude_bound", "None (1.0)", "Open bound on |d| for two-body amplitudes (≤ 1); needs a physical tau2"],
         ["loss_kind", "\"weighted\"", "\"weighted\" (L_w) or \"raw\" (L_raw), used by every method"],
         ["shift", "None", "Fixed one-body (μ<sub>↑</sub>, μ<sub>↓</sub>); None means (0, 0)"],
         ["cholesky_shift", "None", "Default Cholesky shift, (r,) tied or (r, 2) per spin; every method also "
@@ -825,7 +886,7 @@ def options_reference():
         ["gradient_atol, gradient_rtol", "1e-11, 1e-9", "Stop when the projected gradient ≤ atol + rtol × initial "
                                                          "norm"],
         ["amplitude_limit", "None", "Closed amplitude bound ρ &lt; 1; None means (1 − 1e-8) × amplitude_bound"],
-        ["max_abs_t", "30.0", "Cap on |t|"],
+        ["max_abs_t", "None", "Cap on |t|; None means 30, or 1 at unit scale"],
         ["optimize_shift", "False", "Relax the one-body (μ<sub>↑</sub>, μ<sub>↓</sub>) together with t"],
         ["one_body_limit", "None", "Bound 1 + d ≥ 1 − one_body_limit on one-body channels; None means 1 − 1e-8"],
         ["shift_atol, shift_rtol", "0.0, 1e-8", "Largest accepted μ change in the last sweep"],
@@ -931,15 +992,19 @@ def file_format():
               "accepts an OuterOptimizationResult, ExponentialEvaluation, GaugeGradient, "
               "PartitionOptimizationResult or a FixedDecomposition. It reads the decomposition's tables directly, "
               "without building per-channel records, checks every channel (d<sub>L</sub>d<sub>R</sub> = "
-              "−λ<sub>L</sub>λ<sub>R</sub>τ<sub>2</sub> with its own leg spins), refuses non-canonical "
+              "−λ<sub>L</sub>λ<sub>R</sub>τ<sub>2,γ</sub> with its own leg spins and factor), refuses non-canonical "
               "decompositions, and writes the terms already in the layout QCSOR stores. Pickle is not used. The "
-              "format is \"lafqmc-optimized-decomposition\", version 3; version 2 files still load.")]
+              "format is \"lafqmc-optimized-decomposition\", version 4; version 2 and 3 files still load.")]
     out += table(["Item", "Content"], [
         ["attrs", "format, format_version, created, policy, decomp_type, has_nelec, nelec, nbasis, nchol, mu = "
-                  "(μ<sub>↑</sub>, μ<sub>↓</sub>), tau1, tau2, partition, amplitude_bound, denom and "
+                  "(μ<sub>↑</sub>, μ<sub>↓</sub>), tau1, partition, amplitude_bound, denom and "
                   "lambda_electronic (= denom + μ·N + E<sub>c</sub>) of the stored terms, denom_all of all channels, "
                   "drop_identity, dropped_identity, n_one_body, n_two_body, has_cholesky_shift, cholesky_shift (r, 2; "
-                  "zeros without one), cholesky_energy"],
+                  "zeros without one), cholesky_energy, uniform_tau2 (and tau2 only when it is uniform), "
+                  "amplitude_scale = \"physical\" or \"unit\" (saved at τ<sub>2</sub> = 1 from a unit-scale run; "
+                  "|d| may exceed 1, and from_file needs tau2= or max_amplitude=)"],
+        ["tau2", "τ<sub>2</sub> of every rotated factor (r,) at which a and d are stored (ones for a unit-scale "
+                 "file). Versions 2 and 3 stored one value as the attribute tau2"],
         ["h1, v0", "The physical energy integrals: h′ = h − ½ Σ L<super>2</super> and v0 = ½ Σ L<super>2</super> "
                    "for both spins, with the unshifted rotated factors"],
         ["chol_X, chol_ell", "Rotated factor eigenvectors (r, n, n) and unshifted eigenvalues (r, n); QCSOR "
@@ -961,12 +1026,17 @@ def file_format():
           "channel order kept inside each key. Down–up channels are stored under the (0, 1) key with their legs "
           "swapped, so leg 0 is always spin up. drop_identity=True omits channels whose amplitudes are all exactly "
           "zero; this is exact, and Λ shrinks by their weight."),
-        P(f"{c('QCSOR.from_file(path, *, nelec=None, parse=True, thresh=1e-6, iprint=0)')} builds one size group. "
-          "Bases 0 … r−1 are the factor eigenvectors with integrals ℓℓ<super>T</super> (tag thc); bases r (and "
-          "r+1 when the spins need separate bases) are the one-body bases (tag h1). It sets h1 per spin, v0, mu, "
-          "cholesky_shift and cholesky_energy, applies the truncation of Section 5.2, parses the terms for nelec "
-          "(only the stored sector with a Cholesky shift), and checks the parsed denom against the file minus the "
-          "dropped weight. parse_decomposition accepts every amplitude d ≥ −1 and thresh=None."),
+        P(f"{c('QCSOR.from_file(path, *, nelec=None, parse=True, thresh=1e-6, iprint=0, tau2=None, max_amplitude=None, per_factor=True)')} "
+          "builds flat channel tables (kind, basis index, spins, modes, amplitudes, weights), grouped by key "
+          "(basis index, spins) in file order. Bases 0 … r−1 are the factor eigenvectors, with their eigenvalues "
+          "ℓ (chol_ell) and the shifted λ (chol_lam); bases r (and r+1 when the spins need separate bases) are the "
+          "one-body bases, with ε − μ per basis. It applies tau2, given or chosen with max_amplitude (Section "
+          "5.2), sets h1 per spin, v0, mu, cholesky_shift, cholesky_energy and tau2, and applies the truncation "
+          "of Section 5.2. With parse=True (the default) it checks the sector (only the stored one with a "
+          "Cholesky shift) and the loaded denom against the file minus the dropped weight; parse=False skips "
+          "these checks only. Every amplitude d ≥ −1 loads, with any thresh, None included. The force-bias "
+          "options diagonal='kappa' and one_body_shift rebuild the same-spin diagonal and one-body channels; "
+          "κ channels use the loaded tau2 of their factor by default."),
     ]
     return out
 
@@ -976,7 +1046,7 @@ def testing():
     out += [P("pytest.ini only selects tests marked unit, driver or mpi, and these tests carry no markers, so plain "
               "pytest runs none of them. Clear the marker filter:"),
             code('''
-python -m pytest ipie/hamiltonians/optimize_cholesky/tests -m ""        # 281 tests, about 8 min
+python -m pytest ipie/hamiltonians/optimize_cholesky/tests -m ""        # 336 tests, about 8.5 min
 python -m pytest ipie/hamiltonians/optimize_cholesky/tests -m "" \\
     --deselect ipie/hamiltonians/optimize_cholesky/tests/test_reference_golden.py::OracleGoldenTests
                                                                         # about 1.5 min
@@ -1007,13 +1077,28 @@ python -m unittest ipie.hamiltonians.optimize_cholesky.tests.test_loss -v   # on
         ["test_cholesky_shift_optimization", "The outer objective over (θ, μ/s): layouts, start and scale, finite "
                                              "differences, cache and stopping norms, every optimize_gauge mode, "
                                              "near_zero_eigenvalues with a shift"],
-        ["test_io_sor", "The file format, QCSOR.from_file, truncation, walker local energy and propagation"],
+        ["test_io_sor", "The file format, QCSOR.from_file against a channel table built independently from the "
+                        "channel objects, truncation, walker local energy and same-seed propagation"],
         ["test_io_cholesky_shift", "Shifted files: attributes, the QCSOR against a per-channel reference, the "
                                    "sector Hamiltonian and Λ, the sector check, truncation, walker energy and "
                                    "propagation, version 2 files, the wrapper's shift options"],
         ["test_io_arrays", "The save builds no records; files at the amplitude limits load"],
         ["test_wrapper", "QCSOR.optimize_from_cholesky defaults, overrides, validation and limits"],
-        ["test_make_shift", "QCSOR.make_shift in Fock space"],
+        ["test_make_shift", "The make_shift route (from_cholesky with the median shift and the optimal μ) in "
+                            "Fock space; a per-factor τ<sub>2</sub> gets the same μ"],
+        ["test_factor_tau2", "Per-factor τ<sub>2</sub>: a uniform array is bitwise the scalar; Fock-space "
+                             "exactness; losses against dense sums; L<sub>w</sub> and the weighted shift free of "
+                             "τ<sub>2</sub>, L<sub>raw</sub> affine in each τ<sub>2,γ</sub>; intervals; finite "
+                             "differences of every gradient with active bounds; band_tau2; format 4 and version 3 "
+                             "files; the wrapper's dt2; fixed_gauge_commutator_loss against the legacy route"],
+        ["test_unit_scale", "Unit scale: tables and amplitudes against physical ones, exactness, kicks above 1, "
+                            "refused raw loss and amplitude settings; intervals and recorded limits; the relaxed "
+                            "unit solution against the physical one; finite differences with the default and a "
+                            "binding cap; unit files loaded with tau2; rescaling at load; the wrapper's dt2=None"],
+        ["test_suggest_tau2", "Choosing τ<sub>2</sub> at load: suggest_tau2's M, B and weights; "
+                              "from_file(max_amplitude=) per factor and as one value, against tau2= and across "
+                              "unit and physical files; only kept terms count; validation; the iprint table; "
+                              "the wrapper's file end to end"],
         ["test_reference_golden", "Every golden case replayed through the public entry points at 1e-12"],
     ], [3.3, 6.1])
     out += [
@@ -1049,11 +1134,10 @@ def notes(bench):
     out += table(["System", "Relaxed evaluation", "20 iterations", "Per outer evaluation: none / tied / split"],
                  bench, [3.6, 1.6, 1.4, 3])
     out += bullets([
-        "The base commit of the Cholesky-shift steps (3290327) measures the same as this code on this machine, "
-        "with identical losses; the previous edition's numbers (0.050, 0.224 and 0.044 s) were measured in an "
-        "earlier session, so the difference is the machine, not the code. A "
-        "tied shift costs 1–3% per outer evaluation (one diagonalization of h<sub>σ</sub> per trial); the per-spin "
-        "bases of a split one cost 4–36%, most on ab_only H2 (Section 3.5).",
+        "The base commit of the Cholesky-shift steps (3290327) measures the same on this machine, with identical "
+        "losses (the previous edition's 0.050, 0.224 and 0.044 s came from another machine). A tied shift costs "
+        "1–3% per outer evaluation (one diagonalization of h<sub>σ</sub> per trial); a split one's per-spin bases "
+        "4–36%, most on ab_only H2 (Section 3.5).",
         "The pair-loop implementation was estimated at about 20 h per relaxed H2/cc-pVDZ evaluation. On hybrid "
         f"systems the time is dominated by {c('ModeSpace.orbital_K')}; the optional step4b_orbital_K.patch computes "
         "it with two GEMMs (H4/6-31G: 0.038 s against 0.224 s per evaluation when it was measured) at the cost of two test adjustments described with it.",
@@ -1068,18 +1152,19 @@ def notes(bench):
         "branch, not certified global minima. Degeneracies raise GaugeRegularityError rather than being "
         "regularized. Bare h is degenerate for H2/cc-pVDZ and LiH, so a shift gradient at zero shift is undefined "
         "there; the median start avoids it.",
-        f"<b>Sector restriction.</b> A Cholesky shift makes every policy exact only on its sector; the Poisson "
-        f"driver {c('qmc/lafqmc_poisson.py')} reads {c('hamiltonian.Lambda')}, which QCSOR does not set: set "
-        "Λ = denom + μ·N + E<sub>c</sub> there if you use it.",
+        f"<b>Sector restriction.</b> A Cholesky shift makes every policy exact only on its sector. The Poisson "
+        f"driver {c('qmc/lafqmc_poisson.py')} times its events with the channels' weight sum (denom), so its "
+        "walk is exact up to the constant Λ − denom = μ·N + E<sub>c</sub>.",
         "<b>Reserved extensions.</b> GDMOptimizer and solver=\"gdm\" mark where a geometric solver would go: "
         "OuterOptimizer leaves three hooks, _initialize, _step and _build_result, to its children. "
         "backend=\"pytorch\" marks where differentiable implementations would enter, at GaugeEvaluator.",
-        "<b>Changes since the previous edition (2d8c568 with steps 1–7).</b> The Cholesky shift: the forward model "
-        "with tied and per-spin shifts (step 9); gauge and shift gradients (step 10); the outer optimization over "
-        "(θ, μ/s) with the median start (step 11); file format 3 with physical energy integrals, per-spin h1 in "
-        "QCSOR and the wrapper's shift options (step 12); the tied-against-split measurement and the wrapper's "
-        "tied default (step 13); this document's source in docs/ (step 14). Earlier (step 8): the wrapper builds "
-        "eri from chol, and Λ = ham.denom + μ·N with E0 = 0.",
+        "<b>Changes since the previous edition (2d8c568, steps 1–7).</b> Step 8: eri from chol, Λ = denom + "
+        "μ·N, E0 = 0. The Cholesky shift: forward model (9), gradients (10), outer optimization with the median "
+        "start (11), format 3 and the wrapper's shift options (12), tied against split, tied default (13); this "
+        "source in docs/ (14). Per-factor τ<sub>2</sub>, format 4 (15); unit scale, τ<sub>2</sub> = None by "
+        "default, from_file(tau2=) (16); τ<sub>2</sub> chosen at load, from_file(max_amplitude=), suggest_tau2 (17). The sor_base rewrite (force-bias roadmap FB1–FB9): QCSOR holds flat channel tables, make_shift is "
+        "a from_cholesky route, from_file's parse=False only skips its checks, and the file tests run on "
+        "the rewritten walkers.",
     ])
     return out
 

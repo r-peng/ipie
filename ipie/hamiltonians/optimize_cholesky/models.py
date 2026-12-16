@@ -11,7 +11,7 @@ caller-built decomposition), never in the record views.
 from dataclasses import asdict, dataclass
 import math
 from numbers import Integral, Real
-from typing import Optional, Tuple
+from typing import Optional, Tuple, Union
 
 import numpy as np
 
@@ -162,6 +162,18 @@ class Channel:
 
 
 SOURCE_KINDS = ("two_branch", "spin_quartet")
+
+# Default cap |t| <= max_abs_t of the partition intervals: a finite numerical
+# box with a physical tau2 (where the amplitude box usually binds first), and
+# the only constraint on t at unit scale (tau2=None), where it bounds every
+# factor's largest unit-scale kick by e^max_abs_t times its largest |lambda|.
+DEFAULT_MAX_ABS_T = 30.0
+UNIT_MAX_ABS_T = 1.0
+
+
+def default_max_abs_t(unit_scale):
+    """The cap used when max_abs_t is None: UNIT_MAX_ABS_T at unit scale, else DEFAULT_MAX_ABS_T."""
+    return UNIT_MAX_ABS_T if unit_scale else DEFAULT_MAX_ABS_T
 """Source kinds; SourceTable.kind stores the index into this tuple."""
 
 
@@ -241,7 +253,7 @@ class SourceTable(_RecordSequence):
     spin quartet, whose DensitySource.spins is None). The canonical layout
     lists the channels every source emits, in order: source slices[i] =
     [start, stop) and, per channel, its source, branch sign, spins and branch
-    weight factor (Green weight = factor/tau2). Built by
+    weight factor (Green weight = factor/tau2 of the source's factor). Built by
     channels.enumerate_sources; element access returns DensitySource.
     """
 
@@ -360,14 +372,25 @@ class TwoBodyDecomposition:
     amplitudes holds (d_left, d_right) per source, shape (count, 2), unless the
     shift differs between spins; then it is (count, 2, 2) = [source, leg, spin]
     and split is True. A tied or absent shift uses today's (count, 2) layout.
+
+    tau2: the two-body scale, a float, or a read-only (r,) array with one
+    entry per rotated factor (channels.tau2_value; all-equal entries are
+    stored as a float). Factor g's channels have weights (branch factor)/tau2[g]
+    and |d_L d_R| = |W| tau2[g]. factor_tau2 always gives the (r,) form.
+
+    amplitude_bound None marks a unit-scale decomposition (built with
+    tau2=None): tau2 is 1.0, the amplitudes are d/sqrt(tau2) of any physical
+    tau2 at the same t, there is no amplitude box (|d| may exceed 1), and only
+    the weighted loss, which does not depend on tau2, may be evaluated. A
+    physical tau2 is applied when the file is loaded (QCSOR.from_file(tau2=)).
     """
 
     gauge: GaugeState
     policy: str
     nelec: Optional[Tuple[int, int]]
-    tau2: float
+    tau2: Union[float, np.ndarray]
     partition: str
-    amplitude_bound: float
+    amplitude_bound: Optional[float]
     sources: SourceTable
     t: np.ndarray
     amplitudes: np.ndarray
@@ -379,6 +402,23 @@ class TwoBodyDecomposition:
     def split(self):
         """True when the amplitudes are stored per spin, shape (count, 2, 2)."""
         return np.ndim(self.amplitudes) == 3
+
+    @property
+    def uniform_tau2(self):
+        """True when every factor has the same tau2 (stored as a float)."""
+        return np.ndim(self.tau2) == 0
+
+    @property
+    def unit_scale(self):
+        """True for a unit-scale decomposition (tau2=None at construction; no amplitude box)."""
+        return self.amplitude_bound is None
+
+    @property
+    def factor_tau2(self):
+        """(r,) tau2 of every rotated factor, read-only."""
+        values = np.broadcast_to(np.asarray(self.tau2, dtype=np.float64), (self.gauge.X.shape[0],)).copy()
+        values.setflags(write=False)
+        return values
 
     @property
     def spin_eigenvalues(self):
@@ -920,13 +960,16 @@ class InnerOptions:
     1-1e-8) is the closed bound 1+d >= 1-one_body_limit on one-body channels.
     The shift test requires the last sweep to move each mu by at most
     shift_atol + shift_rtol*(max(epsilon)-min(epsilon)).
+    max_abs_t caps |t|; None means DEFAULT_MAX_ABS_T (30) with a physical
+    tau2 and UNIT_MAX_ABS_T (1) at unit scale, where the cap is the only
+    constraint on t. amplitude_limit applies to a physical tau2 only.
     """
 
     max_sweeps: int = 500
     gradient_atol: float = 1e-11
     gradient_rtol: float = 1e-9
     amplitude_limit: Optional[float] = None
-    max_abs_t: float = 30.0
+    max_abs_t: Optional[float] = None
     optimize_shift: bool = False
     one_body_limit: Optional[float] = None
     shift_atol: float = 0.0
@@ -936,7 +979,8 @@ class InnerOptions:
         _solver_integer(self.max_sweeps, "max_sweeps", 0)
         _solver_real(self.gradient_atol, "inner gradient_atol")
         _solver_real(self.gradient_rtol, "inner gradient_rtol")
-        _solver_real(self.max_abs_t, "max_abs_t", positive=True)
+        if self.max_abs_t is not None:
+            _solver_real(self.max_abs_t, "max_abs_t", positive=True)
         if self.amplitude_limit is not None:
             _solver_real(self.amplitude_limit, "amplitude_limit", positive=True)
             if self.amplitude_limit >= 1:

@@ -12,6 +12,7 @@ lists (validated there); those are non-canonical and are accepted by the loss
 kernels and rotation matrices, not by the partition solver or gradients.
 """
 
+import math
 from numbers import Integral, Real
 
 import numpy as np
@@ -46,6 +47,90 @@ def positive_scale(value, name):
     if not np.isfinite(value) or value <= 0:
         raise ValueError(f"{name} must be finite, real, and strictly positive")
     return float(value)
+
+
+# --------------------------------------------------------------------------- two-body scale tau2
+
+def tau2_value(tau2, nchol=None, name="tau2"):
+    """Canonical two-body scale: a positive float, or a read-only (nchol,) array per factor.
+
+    Entry g scales every channel of rotated factor g: its Green weights are
+    (branch factor)/tau2[g] and |d_L d_R| = |W| tau2[g]. The entries belong
+    to the factor slots, not to the factors' content, so they stay put as the
+    gauge moves. A scalar, or an array whose entries are all equal, gives a
+    float, so a uniform tau2 runs exactly the scalar arithmetic. nchol=None
+    accepts any length (the caller checks it against the factors).
+    """
+    if np.ndim(tau2) == 0:
+        if isinstance(tau2, np.ndarray):
+            tau2 = tau2.item()
+        return positive_scale(tau2, name)
+    if isinstance(tau2, (bool, np.bool_)) or np.asarray(tau2).dtype == np.bool_:
+        raise ValueError(f"{name} must be finite, real, and strictly positive")
+    values = _real_array(tau2, name)
+    if values.ndim != 1 or values.size == 0 or (nchol is not None and values.shape != (nchol,)):
+        expected = "(r,)" if nchol is None else f"({nchol},)"
+        raise ValueError(f"{name} must be a positive scalar or an array of shape {expected}; "
+                         f"got shape {values.shape}")
+    if np.any(values <= 0):
+        raise ValueError(f"{name} must be finite, real, and strictly positive")
+    if np.all(values == values[0]):
+        return float(values[0])
+    return _frozen(values, np.float64)
+
+
+def check_tau2_factors(tau2, nchol, name="tau2"):
+    """Raise unless tau2 is a scalar or has one entry per factor."""
+    if np.ndim(tau2) != 0 and np.shape(tau2) != (nchol,):
+        raise ValueError(f"{name} must be a positive scalar or an array of shape ({nchol},); "
+                         f"got shape {np.shape(tau2)}")
+
+
+def two_body_scale(tau2, amplitude_bound, nchol):
+    """(tau2, amplitude_bound) of a decomposition from the user's values.
+
+    tau2=None asks for unit scale: (1.0, None), no amplitude box, and
+    amplitude_bound must be None too. Otherwise tau2 goes through tau2_value
+    and amplitude_bound defaults to 1.0 (an open bound <= 1).
+    """
+    if tau2 is None:
+        if amplitude_bound is not None:
+            raise ValueError("amplitude_bound needs a physical tau2: a unit-scale decomposition (tau2=None) "
+                             "has no amplitude box")
+        return 1.0, None
+    bound = 1.0 if amplitude_bound is None else positive_scale(amplitude_bound, "amplitude_bound")
+    if bound > 1:
+        raise ValueError("amplitude_bound must be <=1 for paired real exponentials")
+    return tau2_value(tau2, nchol), bound
+
+
+def _bound_value(amplitude_bound):
+    """The open amplitude bound as a float; None (unit scale) means no bound (inf)."""
+    if amplitude_bound is None:
+        return math.inf
+    bound = positive_scale(amplitude_bound, "amplitude_bound")
+    if bound > 1:
+        raise ValueError("amplitude_bound must be <=1 for paired real exponentials")
+    return bound
+
+
+def source_log_tau2(tau2, bix, log=math.log):
+    """log tau2 of every source: log(tau2) itself when tau2 is a scalar, else (count,) by factor.
+
+    Every map formula broadcasts either form, and the scalar form keeps the
+    scalar arithmetic bit for bit (log is the scalar logarithm the caller
+    used before per-factor tau2 existed).
+    """
+    if np.ndim(tau2) == 0:
+        return log(tau2)
+    return np.log(np.asarray(tau2, dtype=np.float64))[np.asarray(bix, dtype=np.int64)]
+
+
+def channel_weights(sources, tau2):
+    """Green weights of the canonical channels: branch factor / tau2 of the channel's factor."""
+    if np.ndim(tau2) == 0:
+        return sources.channel_weight/tau2
+    return sources.channel_weight/np.asarray(tau2, dtype=np.float64)[sources.bix[sources.channel_source]]
 
 
 # The single branch table. Each source shares one amplitude pair (d_left, d_right)
@@ -153,7 +238,8 @@ def partition_log_bases(left, right, log_tau, partition):
 
     balanced_log: both legs are absent when W = left*right = 0. anchored_log:
     a leg is absent when its own eigenvalue is zero. The amplitude map, the
-    partition intervals and the bound pullback all start from these.
+    partition intervals and the bound pullback all start from these. log_tau
+    is log tau2: a scalar, or (count,) per source (source_log_tau2).
     """
     with np.errstate(divide="ignore"):
         log_left, log_right = np.log(np.abs(left)), np.log(np.abs(right))
@@ -219,10 +305,12 @@ def leg_log_bases(spin_eigenvalues, sources, log_tau, partition):
     leg scale g is |lam| for a one-spin leg and the RMS over spins for a quartet
     leg; both legs are absent when g_L or g_R vanishes. With equal spins both
     reduce to the shared map (partition_log_bases). -inf marks an absent or
-    unused leg; logs are log|d| at t=0.
+    unused leg; logs are log|d| at t=0. log_tau is log tau2: a scalar, or
+    (count,) per source (source_log_tau2).
     """
     values = leg_values(spin_eigenvalues, sources)
     used = leg_usage(sources)
+    half_log_tau = 0.5*log_tau if np.ndim(log_tau) == 0 else 0.5*np.asarray(log_tau)[:, None, None]
     with np.errstate(divide="ignore"):
         logs = np.where(used, np.log(np.abs(values)), -np.inf)
     if partition == "balanced_log":
@@ -230,11 +318,11 @@ def leg_log_bases(spin_eigenvalues, sources, log_tau, partition):
         absent = np.any(scale == -np.inf, axis=1)
         with np.errstate(invalid="ignore"):
             offset = 0.5*(scale[:, ::-1] - scale)
-            logs = logs + 0.5*log_tau + offset[:, :, None]
+            logs = logs + half_log_tau + offset[:, :, None]
         logs[absent] = -np.inf
         logs = np.where(used, logs, -np.inf)
     else:
-        logs = logs + 0.5*log_tau
+        logs = logs + half_log_tau
     signs = np.sign(values)
     signs[:, 1, :] *= -1.0
     return logs, signs
@@ -272,10 +360,14 @@ def fixed_partition_amplitudes(eigenvalues, sources, tau2, t=None,
     anchored_log: ell_left*sqrt(tau2)*exp(t),
                  -ell_right*sqrt(tau2)*exp(-t).
 
+    tau2: a positive scalar, or (r,) per factor (tau2_value); each source
+    uses its own factor's value.
+
     sources: a SourceTable or a sequence of DensitySource. t=None means zero
     log ratios; a finite scalar broadcasts to every source. All requested
     amplitudes must satisfy abs(d)<amplitude_bound<=1. The paired
     real-exponential domain is checked, never repaired by clipping.
+    amplitude_bound=None (unit scale) checks only finiteness and underflow.
 
     eigenvalues of shape (2, r, n) are per spin (split Cholesky shifts): d is
     then (count, 2, 2) = [source, leg, spin] from leg_log_bases, with zeros
@@ -283,15 +375,14 @@ def fixed_partition_amplitudes(eigenvalues, sources, tau2, t=None,
     """
     if np.ndim(eigenvalues) == 3:
         return _split_partition_amplitudes(eigenvalues, sources, tau2, t, partition, amplitude_bound)
-    tau2 = positive_scale(tau2, "tau2")
-    bound = positive_scale(amplitude_bound, "amplitude_bound")
-    if bound > 1:
-        raise ValueError("amplitude_bound must be <=1 for paired real exponentials")
+    tau2 = tau2_value(tau2)
+    bound = _bound_value(amplitude_bound)
     if partition not in ("balanced_log", "anchored_log"):
         raise ValueError("partition must be 'balanced_log' or 'anchored_log'")
     ell = _real_array(eigenvalues, "eigenvalues")
     if ell.ndim != 2:
         raise ValueError("eigenvalues must have shape (r,n)")
+    check_tau2_factors(tau2, ell.shape[0])
     bix, modes = _source_index_arrays(sources)
     count = bix.shape[0]
     if t is None:
@@ -310,7 +401,8 @@ def fixed_partition_amplitudes(eigenvalues, sources, tau2, t=None,
                                  | np.any(modes >= ell.shape[1], axis=1))[0])
         raise ValueError(f"Invalid basis or mode indices in source {bad}")
     left, right = ell[bix, modes[:, 0]], ell[bix, modes[:, 1]]
-    amplitudes, logs_left, logs_right = partition_map(left, right, ratios, np.log(tau2), partition)
+    amplitudes, logs_left, logs_right = partition_map(left, right, ratios, source_log_tau2(tau2, bix, np.log),
+                                                      partition)
     _check_amplitude_domain(amplitudes, logs_left, logs_right, np.log(bound), bound, bix, modes)
     ratios.setflags(write=False)
     amplitudes.setflags(write=False)
@@ -318,10 +410,8 @@ def fixed_partition_amplitudes(eigenvalues, sources, tau2, t=None,
 
 
 def _map_arguments(tau2, amplitude_bound, partition):
-    tau2 = positive_scale(tau2, "tau2")
-    bound = positive_scale(amplitude_bound, "amplitude_bound")
-    if bound > 1:
-        raise ValueError("amplitude_bound must be <=1 for paired real exponentials")
+    tau2 = tau2_value(tau2)
+    bound = _bound_value(amplitude_bound)
     if partition not in ("balanced_log", "anchored_log"):
         raise ValueError("partition must be 'balanced_log' or 'anchored_log'")
     return tau2, bound
@@ -333,6 +423,7 @@ def _split_partition_amplitudes(eigenvalues, sources, tau2, t, partition, amplit
     lam = _real_array(eigenvalues, "eigenvalues")
     if lam.ndim != 3 or lam.shape[0] != 2:
         raise ValueError("per-spin eigenvalues must have shape (2,r,n)")
+    check_tau2_factors(tau2, lam.shape[1])
     sources = source_table(sources)
     count = len(sources)
     if t is None:
@@ -351,7 +442,7 @@ def _split_partition_amplitudes(eigenvalues, sources, tau2, t, partition, amplit
         bad = int(np.flatnonzero((bix < 0) | (bix >= lam.shape[1]) | np.any(modes < 0, axis=1)
                                  | np.any(modes >= lam.shape[2], axis=1))[0])
         raise ValueError(f"Invalid basis or mode indices in source {bad}")
-    logs, signs = leg_log_bases(lam, sources, np.log(tau2), partition)
+    logs, signs = leg_log_bases(lam, sources, source_log_tau2(tau2, bix, np.log), partition)
     amplitudes, shifted = leg_partition_map(logs, signs, ratios)
     flat_logs, flat = shifted.reshape(count, 4), amplitudes.reshape(count, 4)
     over = np.max(flat_logs, axis=1, initial=-np.inf) >= np.log(bound)
@@ -399,6 +490,7 @@ def canonical_table(sources, amplitudes, tau2):
     """ChannelTable of the canonical layout: channel c = sign_c*(d_left, d_right) of its source.
 
     Per-spin amplitudes (count, 2, 2) give each channel the values of its own leg spins.
+    The weights are the branch factors over tau2 (scalar, or the channel's factor entry).
     """
     src = sources.channel_source
     sign = sources.channel_sign
@@ -413,13 +505,14 @@ def canonical_table(sources, amplitudes, tau2):
     modes = sources.modes[src]
     return ChannelTable(_frozen(sources.bix[src], np.int64), _frozen(sources.channel_spins, np.int64),
                         _frozen(modes, np.int64), _frozen(d, np.float64),
-                        _frozen(sources.channel_weight/tau2, np.float64))
+                        _frozen(channel_weights(sources, tau2), np.float64))
 
 
 def _two_body_from_amplitudes(gauge, policy, nelec, tau2, partition, amplitude_bound,
                               sources, t, amplitudes, cholesky_shift=None):
     """Assemble a canonical TwoBodyDecomposition from per-source log ratios and amplitudes."""
-    return TwoBodyDecomposition(gauge, policy, nelec, tau2, partition, float(amplitude_bound),
+    return TwoBodyDecomposition(gauge, policy, nelec, tau2, partition,
+                                None if amplitude_bound is None else float(amplitude_bound),
                                 sources, t, amplitudes, canonical_table(sources, amplitudes, tau2), True,
                                 cholesky_shift)
 
@@ -492,8 +585,8 @@ def one_body_matrices(h, chol, mu, nelec):
     return tuple(h + np.einsum("g,gpq->pq", m - mu[:, s], chol) for s in (0, 1))
 
 
-def build_two_body_channels(problem, gauge, tau2, t=None, *, partition="balanced_log",
-                            amplitude_bound=1.0, cholesky_shift=None, per_spin=False):
+def build_two_body_channels(problem, gauge, tau2=None, t=None, *, partition="balanced_log",
+                            amplitude_bound=None, cholesky_shift=None, per_spin=False):
     """Build a reference two-body decomposition at a supplied validated gauge.
 
     t is indexed by enumerate_sources(problem), not by individual channels.
@@ -502,21 +595,27 @@ def build_two_body_channels(problem, gauge, tau2, t=None, *, partition="balanced
     validated here against the original tensors (reusing the problem's input
     report). GaugeEvaluator builds the same channels without these checks.
 
+    tau2: a positive scalar, or (r,) per rotated factor (tau2_value): factor
+    g's channels have weights (branch factor)/tau2[g] and |d_L d_R| = |W| tau2[g].
+    tau2=None builds the unit-scale decomposition (tau2 = 1, no amplitude
+    box; TwoBodyDecomposition.unit_scale). amplitude_bound defaults to 1.0
+    with a physical tau2 and must stay None at unit scale.
+
     cholesky_shift: None, (r,) tied or (r, 2) per-spin shifts of the rotated
     factors (cholesky_shift_array); the channels then use ell - mu. A split
     shift stores per-spin amplitudes (TwoBodyDecomposition.split);
     per_spin=True does so for any shift (needed for a per-spin shift gradient).
     """
     policy = _problem_policy(problem)
-    tau2 = positive_scale(tau2, "tau2")
+    tau2, amplitude_bound = two_body_scale(tau2, amplitude_bound, problem.data.nchol)
     validate_gauge_state(problem.data, gauge, problem.report.options, input_report=problem.report)
     mu = cholesky_shift_array(cholesky_shift, problem.data.nchol, policy)
     check_cholesky_shift(mu, policy, problem.nelec)
     sources = enumerate_sources(problem)
     ratios, amplitudes = fixed_partition_amplitudes(
         map_eigenvalues(gauge.eigenvalues, mu, per_spin), sources, tau2, t, partition, amplitude_bound)
-    weight = 1.0 / tau2
-    if not np.isfinite(weight) or weight <= 0:
+    weight = 1.0 / tau2 if np.ndim(tau2) == 0 else 1.0 / np.asarray(tau2)
+    if not np.all(np.isfinite(weight)) or np.any(weight <= 0):
         raise ValueError("tau2 gives a nonrepresentable positive channel coefficient")
     return _two_body_from_amplitudes(gauge, policy, problem.nelec, tau2, partition,
                                      amplitude_bound, sources, ratios, amplitudes, mu)
@@ -633,11 +732,13 @@ def one_body_at_shift(one_body, shift, nelec):
                                       shift, one_body.spins, nelec, one_body.cholesky_shift)
 
 
-def build_fixed_decomposition(problem, gauge, tau1, tau2, t=None, *,
-                              partition="balanced_log", amplitude_bound=1.0, shift=None,
+def build_fixed_decomposition(problem, gauge, tau1, tau2=None, t=None, *,
+                              partition="balanced_log", amplitude_bound=None, shift=None,
                               cholesky_shift=None, per_spin=False):
     """Build both lists with the same policy, without normalizing either list.
 
+    tau2: a positive scalar, (r,) per rotated factor, or None for unit scale
+    (build_two_body_channels).
     cholesky_shift: None, (r,) tied or (r, 2) per-spin shifts of the gauge's
     rotated factors; see build_two_body_channels and build_one_body_channels.
     per_spin=True stores both lists per spin even for a tied or absent shift.

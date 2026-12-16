@@ -4,14 +4,27 @@ save_decomposition(path, source) accepts an OuterOptimizationResult,
 ExponentialEvaluation, GaugeGradient, PartitionOptimizationResult or a plain
 FixedDecomposition. It writes the terms already laid out the way QCSOR stores
 them, so ipie.hamiltonians.sor_base.QCSOR.from_file reads plain arrays and
-never builds per-channel Python objects. Format version 3:
+never builds per-channel Python objects. Format version 4:
 
   attrs         format/version, policy, decomp_type, nelec, mu=(mu_up,mu_down),
-                tau1, tau2, partition, amplitude_bound, denom and
+                tau1, partition, amplitude_bound, denom and
                 lambda_electronic of the retained terms, denom_all of all
                 channels, drop_identity, dropped_identity, term counts,
-                has_cholesky_shift, cholesky_shift (r,2; zeros without one)
-                and cholesky_energy E_c (0 without one)
+                has_cholesky_shift, cholesky_shift (r,2; zeros without one),
+                cholesky_energy E_c (0 without one), uniform_tau2 (and tau2,
+                the common value, only when it is uniform), and
+                amplitude_scale: "physical" (the stored a and d are the ones
+                the walk uses) or "unit" (a unit-scale decomposition, saved
+                at tau2 = 1 with |d| possibly >= 1; QCSOR.from_file needs a
+                tau2, or max_amplitude= to choose one, to load it).
+                amplitude_bound is the bound |d| < 1 the
+                loaded terms must satisfy.
+  tau2          two-body scale of every rotated factor (r,) at which a and d
+                are stored: factor g's channels have weights (branch
+                factor)/tau2[g] and d_L d_R = -lambda_L lambda_R tau2[g]
+                (all ones for a unit-scale file). QCSOR.from_file(tau2=)
+                rescales the two-body terms to another tau2: a*tau2/tau2',
+                d*sqrt(tau2'/tau2).
   h1, v0        the PHYSICAL energy integrals: h' = h - 1/2 sum_g L_g^2 and
                 v0 = 1/2 sum_g L_g^2 for both spins (h1 + v0 = bare h), with the
                 unshifted rotated factors L_g; local energies need no constant
@@ -35,8 +48,9 @@ never builds per-channel Python objects. Format version 3:
 
 On the (N_up, N_down) sector sum_i a_i U_i = Lambda I - H with Lambda =
 lambda_electronic = denom + mu.N + E_c. With a Cholesky shift the channels
-are exact on the stored sector only. Version 2 files (no Cholesky shift,
-h1_X of shape (n,n)) still load.
+are exact on the stored sector only. Version 3 files (one tau2, stored as an
+attribute) and version 2 files (no Cholesky shift, h1_X of shape (n,n))
+still load.
 
 The term order is: one-body keys first, keys in first-occurrence order of the
 optimizer's channel list, channel order kept within a key. (down,up) channels
@@ -63,8 +77,10 @@ from .models import (
 
 
 FORMAT = "lafqmc-optimized-decomposition"
-FORMAT_VERSION = 3
-READABLE_VERSIONS = (2, 3)
+FORMAT_VERSION = 4
+READABLE_VERSIONS = (2, 3, 4)
+# What the stored amplitudes mean (version 4 on). Only "physical" exists so far.
+AMPLITUDE_SCALES = ("physical", "unit")
 
 POLICY_TO_DECOMP_TYPE = {"hybrid": "all", "ab_only": "ab_only", "aa_only": "aa_only"}
 _SPIN_CLASSES = ((0, 0), (1, 1), (0, 1))
@@ -201,8 +217,10 @@ def _arrays_from_decomposition(decomposition):
         "ell": np.asarray(gauge.eigenvalues, dtype=np.float64), "X": np.asarray(gauge.X, dtype=np.float64),
         "cholesky_shift": mu, "cholesky_energy": float(decomposition.cholesky_energy),
         "lam": np.asarray(two.spin_eigenvalues, dtype=np.float64),
-        "tau2": float(two.tau2), "partition": str(two.partition),
-        "amplitude_bound": float(two.amplitude_bound), "t": np.asarray(two.t, dtype=np.float64).reshape(-1),
+        "tau2": np.array(two.factor_tau2, dtype=np.float64), "uniform_tau2": bool(two.uniform_tau2),
+        "partition": str(two.partition),
+        "amplitude_bound": 1.0 if two.unit_scale else float(two.amplitude_bound),
+        "unit_scale": bool(two.unit_scale), "t": np.asarray(two.t, dtype=np.float64).reshape(-1),
         "src_bix": np.array(src.bix, dtype=np.int64), "src_modes": _pairs(src.modes, np.int64, nsrc),
         "legs": np.asarray(two.leg_amplitudes, dtype=np.float64).reshape(nsrc, 2, 2),
         "slices": _pairs(src.slices, np.int64, nsrc),
@@ -267,10 +285,17 @@ def _check_arrays(data, rtol=1e-12):
     _require(np.all((spins2 == 0) | (spins2 == 1)) and np.all((modes2 >= 0) & (modes2 < n)),
              "Invalid two-body spins or modes")
     _require(np.all(np.isfinite(a2) & (a2 > 0)), "Two-body weights must be finite and positive")
-    _require(np.all(np.abs(d2) < 1.), "Two-body amplitudes must satisfy |d|<1")
-    # Every channel: d_L d_R = -lambda_L lambda_R tau2 with its own leg spins.
+    tau2 = data["tau2"]
+    _require(tau2.shape == (r,) and np.all(np.isfinite(tau2) & (tau2 > 0)),
+             "tau2 must be positive and finite, one value per factor")
+    if data["unit_scale"]:
+        _require(np.all(tau2 == 1.) and np.all(np.isfinite(d2)), "A unit-scale decomposition has tau2 = 1")
+    else:
+        _require(np.all(np.abs(d2) < 1.), "Two-body amplitudes must satisfy |d|<1")
+    _require(data["uniform_tau2"] == bool(np.all(tau2 == tau2[0])), "uniform_tau2 disagrees with tau2")
+    # Every channel: d_L d_R = -lambda_L lambda_R tau2[g] with its own leg spins and factor.
     W = lam[spins2[:, 0], bix2, modes2[:, 0]]*lam[spins2[:, 1], bix2, modes2[:, 1]]
-    _require(np.all(np.isclose(d2[:, 0]*d2[:, 1], -W*data["tau2"], rtol=rtol, atol=1e-300)),
+    _require(np.all(np.isclose(d2[:, 0]*d2[:, 1], -W*tau2[bix2], rtol=rtol, atol=1e-300)),
              "A channel violates d_left*d_right = -lambda_left*lambda_right*tau2")
 
     src_bix, src_modes, legs, slices = data["src_bix"], data["src_modes"], data["legs"], data["slices"]
@@ -382,7 +407,11 @@ def save_decomposition(path, source, *, drop_identity=False, metadata=None, over
     Read it back with ipie.hamiltonians.sor_base.QCSOR.from_file(path). A
     decomposition with a Cholesky shift is stored with its shifted channels,
     per-spin one-body bases, the shift and E_c; the energy integrals (h1, v0,
-    chol_ell) stay the physical, unshifted ones.
+    chol_ell) stay the physical, unshifted ones. A per-factor tau2 is stored
+    as the (r,) dataset tau2 (always written; attribute tau2 too when uniform).
+    A unit-scale decomposition (tau2=None) is saved with amplitude_scale
+    "unit" and tau2 = 1; QCSOR.from_file loads it only with a tau2, given
+    (tau2=) or chosen from the kicks (max_amplitude=; see sor_base.suggest_tau2).
     drop_identity=True omits channels whose amplitudes are all exactly zero
     (exact; Lambda shrinks by their weight). metadata: a JSON-compatible user
     dictionary stored verbatim. An existing file raises FileExistsError unless
@@ -412,7 +441,10 @@ def save_decomposition(path, source, *, drop_identity=False, metadata=None, over
         f.attrs["nchol"] = int(data["chol"].shape[0])
         f.attrs["mu"] = np.array(shift, dtype=np.float64)
         f.attrs["tau1"] = data["tau1"]
-        f.attrs["tau2"] = data["tau2"]
+        f.attrs["uniform_tau2"] = data["uniform_tau2"]
+        if data["uniform_tau2"]:
+            f.attrs["tau2"] = float(data["tau2"][0])
+        f.attrs["amplitude_scale"] = "unit" if data["unit_scale"] else "physical"
         f.attrs["partition"] = data["partition"]
         f.attrs["amplitude_bound"] = data["amplitude_bound"]
         f.attrs["denom"] = layout["denom"]
@@ -428,6 +460,7 @@ def save_decomposition(path, source, *, drop_identity=False, metadata=None, over
         f.attrs["cholesky_energy"] = data["cholesky_energy"]
         for name in _CORE + (("chol_lam",) if mu is not None else ()):
             f.create_dataset(name, data=layout[name])
+        f.create_dataset("tau2", data=data["tau2"])
         g = f.create_group("provenance")
         g.attrs["record"] = record
         g.attrs["user_metadata"] = user_metadata

@@ -30,8 +30,10 @@ from .channels import (
     partition_map,
     positive_scale,
     source_eigenvalues,
+    source_log_tau2,
 )
 from .models import (
+    default_max_abs_t,
     FixedDecomposition,
     InnerOptions,
     PartitionCoefficients,
@@ -108,7 +110,7 @@ def _with_partitions(decomposition, t):
         table=canonical_table(two.sources, amplitudes, two.tau2), canonical=True))
 
 
-def partition_bounds(decomposition, *, amplitude_limit=None, max_abs_t=30.0):
+def partition_bounds(decomposition, *, amplitude_limit=None, max_abs_t=None):
     """Closed, fixed-gauge feasible intervals, shape (number_of_sources,2).
 
     With base magnitudes |d_L(0)|, |d_R(0)|, intersect
@@ -118,6 +120,8 @@ def partition_bounds(decomposition, *, amplitude_limit=None, max_abs_t=30.0):
     below that open-domain bound. max_abs_t is a finite numerical box:
     for anchored_log at W=0 a surviving leg otherwise reaches its infimum
     only at infinite t. Such box-limited results are visible in bounds.
+    max_abs_t=None means 30, or 1 for a unit-scale decomposition, whose
+    intervals are [-max_abs_t, max_abs_t] (no amplitude box, no rho).
 
     The initial t must be feasible for optimize_partitions; this function
     only constructs bounds. It never clips individual amplitudes.
@@ -130,7 +134,18 @@ def partition_bounds(decomposition, *, amplitude_limit=None, max_abs_t=30.0):
 
 
 def _partition_limits(amplitude_bound, amplitude_limit, max_abs_t):
-    cap = positive_scale(max_abs_t, "max_abs_t")
+    """(rho, cap): the amplitude limit and the t cap, with their defaults resolved.
+
+    amplitude_bound None (unit scale) has no amplitude box: rho is inf, and
+    an amplitude_limit other than None (or a recorded inf) is refused.
+    """
+    unit = amplitude_bound is None
+    cap = positive_scale(default_max_abs_t(unit) if max_abs_t is None else max_abs_t, "max_abs_t")
+    if unit:
+        if amplitude_limit is not None and amplitude_limit != math.inf:
+            raise ValueError("amplitude_limit needs a physical tau2: a unit-scale decomposition (tau2=None) "
+                             "has no amplitude box; its t is bounded by max_abs_t")
+        return math.inf, cap
     rho = (1.0-1e-8)*amplitude_bound if amplitude_limit is None else positive_scale(
         amplitude_limit, "amplitude_limit")
     if not 0 < rho < amplitude_bound or not np.log(rho) < np.log(amplitude_bound):
@@ -144,18 +159,20 @@ def interval_logs(eigenvalues, sources, tau2, partition, log_rho):
     -inf (lower) / +inf (upper) mark a leg that supplies no amplitude bound.
     Shared by the partition intervals and the bound pullback. Per-spin
     eigenvalues (2, r, n) bound each leg by its largest spin amplitude.
+    tau2 is a scalar or (r,) per factor; each source uses its factor's value.
     """
+    log_tau = source_log_tau2(tau2, sources.bix)
     if np.ndim(eigenvalues) == 3:
-        logs, _ = leg_log_bases(eigenvalues, sources, math.log(tau2), partition)
+        logs, _ = leg_log_bases(eigenvalues, sources, log_tau, partition)
         log_left, log_right = np.max(logs[:, 0, :], axis=1), np.max(logs[:, 1, :], axis=1)
         return log_right - log_rho, log_rho - log_left
     left, right = source_eigenvalues(eigenvalues, sources)
-    log_left, log_right = partition_log_bases(left, right, math.log(tau2), partition)
+    log_left, log_right = partition_log_bases(left, right, log_tau, partition)
     return log_right - log_rho, log_rho - log_left
 
 
 def _partition_intervals(eigenvalues, sources, tau2, partition, amplitude_bound, *,
-                         amplitude_limit=None, max_abs_t=30.0):
+                         amplitude_limit=None, max_abs_t=None):
     """Same bounds before a feasible starting decomposition has been built."""
     rho, cap = _partition_limits(amplitude_bound, amplitude_limit, max_abs_t)
     lower_amp, upper_amp = interval_logs(eigenvalues, sources, tau2, partition, math.log(rho))
@@ -230,11 +247,12 @@ class _InnerState:
         # (r, n) for unshifted or tied shifts; (2, r, n) per spin when the shift is split.
         self.ell = np.asarray(two.map_eigenvalues, dtype=np.float64)
         self.split = two.split
-        self.tau2, self.partition = float(two.tau2), two.partition
+        self.tau2, self.partition = two.tau2, two.partition
         self.t = np.array(two.t, dtype=np.float64, copy=True)
         self.amplitudes = np.array(two.amplitudes, dtype=np.float64, copy=True)
         self.src_bix, self.src_modes = sources.bix, sources.modes
-        self.log_tau = math.log(self.tau2)
+        # log tau2: a float for a uniform tau2, else one value per source (its factor's).
+        self.log_tau = source_log_tau2(self.tau2, sources.bix)
         if self.split:
             self.leg_logs, self.leg_signs = leg_log_bases(self.ell, sources, self.log_tau, self.partition)
         else:
@@ -301,8 +319,9 @@ class _InnerState:
         if self.split:
             self.amplitudes[lo:hi] = leg_partition_map(self.leg_logs[lo:hi], self.leg_signs[lo:hi], t)[0]
         else:
+            log_tau = self.log_tau if np.ndim(self.log_tau) == 0 else self.log_tau[lo:hi]
             self.amplitudes[lo:hi] = partition_map(self.src_left[lo:hi], self.src_right[lo:hi], t,
-                                                   self.log_tau, self.partition)[0]
+                                                   log_tau, self.partition)[0]
         self.t[lo:hi] = t
 
     def factor_terms(self, g, field):

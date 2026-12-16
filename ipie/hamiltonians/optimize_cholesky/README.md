@@ -80,9 +80,32 @@ Then, for LAFQMC:
 
 ```python
 from ipie.hamiltonians.sor_base import QCSOR
+from ipie.trial_wavefunction.lafqmc_single_det import SingleDet
+from ipie.walkers.lafqmc_uhf_walkers import UHFWalkers
+from ipie.qmc.lafqmc import LAFQMC
 
 ham = QCSOR.from_file(path, nelec=(2, 2), thresh=None)   # thresh=None: no truncation (exact)
+# a unit-scale file (the wrapper's default, tau2=None) needs its two-body scale at load:
+# ham = QCSOR.from_file(path, nelec=(2, 2), max_amplitude=0.5)   # or tau2=...; see ham.tau2
+n = ham.nbasis
+# psi: (n, N_up + N_down) UHF orbitals in the basis of h1, up columns first
+afqmc = LAFQMC.build(ham, SingleDet(psi, (2, 2), n), UHFWalkers(psi, 2, 2, n, 1000, None),
+                     seed=1, num_steps_per_block=round(ham.Lambda),    # one block = one unit of time
+                     num_blocks=40, num_eq_blocks=20, eq_num_steps_per_block=round(ham.Lambda))
+afqmc.run(estimator_filename="estimates.h5")
 ```
+
+One step is `1/Lambda` of imaginary time: each walker draws one channel with
+probability `a_i/sum(a)` and its weight picks up the overlap ratio; a negative
+ratio removes the walker (the constrained path). Every block prints a growth
+energy and the killed weight by channel kind (`afqmc.block_stats`).
+
+**Force bias.** `LAFQMC.build(..., force_bias=True, c0=...)` re-expands each
+channel around the walker's mixed densities (note "LAFQMC", eq. 35). It is
+exact in free projection but diverged under the constrained path in the
+H2/cc-pVDZ validation (κ step factors above 1e30 within 2–3 units of imaginary
+time), so `run` warns and it is not for production runs; see the `ipie.qmc.lafqmc`
+module docstring. The default, `force_bias=False`, is the walk described here.
 
 **Energies after loading.** On the `(N_up, N_down)` sector,
 `sum_i a_i U_i = Lambda I - H` with
@@ -93,9 +116,9 @@ constant added to a local energy measured with `ham.h1`. The energy
 integrals (`ham.h1`, `v0` and the factor integrals `W = ell ell^T`) are always
 the physical, unshifted ones, even when the channels carry a Cholesky
 shift, so `from_file` leaves `E0 = 0`. `ham.h1` has shape `(2, n, n)`, one
-copy per spin, as `decompose_h1` produces.
+copy per spin, as `QCSOR.from_cholesky` produces.
 
-**Cholesky shifts in the file** (format version 3):
+**Cholesky shifts in the file** (since format version 3):
 - the channels are stored shifted, with per-spin one-body bases (the
   eigenbases of `h_s`);
 - the file adds `cholesky_shift`, `cholesky_energy` and the shifted channel
@@ -104,10 +127,13 @@ copy per spin, as `decompose_h1` produces.
 - a shifted file is exact only on the sector it was built for, so `from_file`
   refuses any other `nelec`.
 
-Version 2 files still load. `make_shift` is a separate preprocessing route
-and is unchanged.
+Version 2 and 3 files still load. The older one-shot `make_shift` route is
+`QCSOR.from_cholesky(h1, chol, nelec, tau1, tau2, cholesky_shift="median",
+one_body_shift="optimal")` since the `sor_base` rewrite (below). `tau2` may be
+per factor there: the optimal `mu` does not depend on it, so this is also
+make_shift followed by a variable `dt2`.
 
-`QCSOR.optimize_from_cholesky(h1, chol, nelec, tau1, tau2, path, ...)`
+`QCSOR.optimize_from_cholesky(h1, chol, nelec, tau1, tau2=None, source=path, ...)`
 does both steps in one call. It builds `eri = einsum("gpr,gqs->prqs", chol, chol)`
 itself, so the decomposition is exact for the Hamiltonian that `chol`
 represents. Its options are keyword-only, and an unknown name raises
@@ -123,14 +149,98 @@ You can override:
 
 - `maxiter`, `verbosity`, `gradient_atol`, `gradient_rtol` (outer loop);
 - `maxsweep`, `inner_atol`, `inner_rtol`, `amplitude_limit`,
-  `one_body_limit` (inner solve);
+  `one_body_limit`, `max_abs_t` (inner solve);
 - whole `options=` / `inner_options=` objects.
+
+Its `tau2` argument (`dt2`) defaults to `None`, the unit scale below: the
+file is then saved at unit scale and needs a `tau2` when it is loaded. The
+positional call `(h1, chol, nelec, dt1, dt2, path)` still works. `dt2` may
+also be a number, an `(r,)` array (one value per
+rotated factor), or `"band"` together with `max_amplitude=c`. `"band"` sets
+`tau2_g = c**2 / B_g**2`, where `B_g` is the largest `|lambda|` of rotated
+factor `g` at the starting gauge and starting Cholesky shift
+(`optimizers.band_tau2`); every factor's largest kick at `t = 0` is then `c`.
+This is the rule behind `make_shift`'s `facs`.
 
 The illustrative `tau1`, `tau2` are not universal. Choose them so the
 amplitudes are feasible for your integrals. Two-body amplitudes need
 `|d| < amplitude_bound <= 1`, and one-body amplitudes need `1 + d > 0`. A
 smaller `tau2` makes more gauges feasible. Amplitudes are checked, never
 clipped.
+
+**Per-factor tau2.** Everywhere `tau2` is accepted (`build_fixed_decomposition`,
+`GaugeEvaluator`, `fixed_partition_amplitudes`, the wrapper,
+`QCSOR.fixed_gauge_commutator_loss`) it may be a scalar or an `(r,)` array:
+factor `g`'s channels have weights `(branch factor)/tau2[g]` and
+`|d_L d_R| = |W| tau2[g]`. Two consequences:
+
+- **The weighted loss does not depend on `tau2`** at fixed `t` (each
+  channel's `a d^2` is free of it), and neither does the weighted one-body
+  shift. `tau2` reaches the weighted optimization only through the amplitude
+  box, i.e. the partition intervals. The raw loss is affine in each
+  `tau2[g]` and scales as `tau2[g] tau2[h]` for pairs of factors.
+- **Entries belong to the rotated factor slots,** not to the factors'
+  content, and stay put while the gauge moves. With the raw loss and
+  unequal entries, the gauge optimizer is rewarded for rotating
+  commutator-heavy content into small-`tau2` slots.
+
+An array whose entries are all equal is stored as a float
+(`two_body.tau2`), so it runs exactly the scalar arithmetic;
+`two_body.factor_tau2` always gives the `(r,)` form, and
+`GaugeEvaluator.with_tau2(tau2)` returns a configured copy.
+
+**Unit scale (`tau2=None`).** Because the weighted loss does not depend on
+`tau2`, `tau2=None` (the default of `GaugeEvaluator`, the builders and the
+wrapper) optimizes without one:
+
+- the decomposition is built at `tau2 = 1` (`two_body.unit_scale`,
+  `amplitude_bound` None), and its amplitudes are `d / sqrt(tau2[g])` of any
+  physical `tau2` at the same `t`;
+- there is no amplitude box; `t` is capped at `|t| <= max_abs_t`, default
+  **1** here (30 with a physical `tau2`). The cap bounds every factor's
+  largest unit-scale kick by `e^max_abs_t` times its largest `|lambda|`
+  (√2 times that for a split shift), so the `tau2` chosen at load cannot be
+  forced arbitrarily small;
+- only `loss_kind="weighted"` is allowed; the raw loss, `commutator_loss`,
+  `amplitude_limit` and `amplitude_bound` need a physical `tau2` and raise;
+- with no amplitude bound active, the unit solution equals the physical one
+  with the same cap.
+
+`save_decomposition` writes a unit-scale result with
+`amplitude_scale="unit"` and `tau2 = 1`. `QCSOR.from_file(path, tau2=...)`
+applies a physical `tau2` when loading: every two-body term of factor `g`
+becomes `a * stored[g] / tau2[g]`, `d * sqrt(tau2[g] / stored[g])`, which is
+exact. Each kept `|d|` must stay below 1; otherwise the error names the
+factor and the largest `tau2` it allows. Physical files rescale the same
+way (or load as stored without `tau2=`), and `ham.tau2` records the `(r,)`
+values loaded.
+
+**Choosing `tau2` at load.** `QCSOR.from_file(path, max_amplitude=c)`
+(0 < c < 1, no default, exclusive with `tau2=`) chooses it for you:
+
+```python
+from ipie.hamiltonians.sor_base import QCSOR, suggest_tau2
+
+report = suggest_tau2(path, 0.5)             # tau2, max_kick (M), band (B), two_body_weight, ...
+ham = QCSOR.from_file(path, max_amplitude=0.5)          # same tau2; largest |d| of every factor = 0.5
+ham = QCSOR.from_file(path, max_amplitude=0.5, per_factor=False)   # one tau2 for all factors
+```
+
+- `tau2_g = c^2 / M_g^2`, where `M_g` is the largest unit-scale kick
+  `|d| / sqrt(stored tau2_g)` among factor `g`'s two-body terms that survive
+  the truncation `thresh`. Every factor's largest `|d|` is then exactly `c`.
+- `per_factor=False` uses one `tau2 = c^2 / max(M)^2`, for comparisons with
+  single-`dt2` runs; on LiH/STO-3G, H4/6-31G and H2/cc-pVDZ (unit-scale
+  wrapper files) its two-body Λ was 3.8–9.4× the per-factor one.
+- A factor with no kept nonzero kick gets the largest `tau2` of the others;
+  its terms, if any, are truncated and not checked.
+- `c` applies to the two-body kicks only; `tau1` stays as optimized.
+- `suggest_tau2(path, c, per_factor=..., thresh=...)` (also
+  `QCSOR.suggest_tau2`) returns the same values without loading, with the
+  band `B_g = max|lambda_g|` for comparison and the two- and one-body
+  weight sums. `iprint=1` prints the per-factor table when loading.
+
+A unit-scale file without `tau2=` or `max_amplitude=` raises.
 
 ## Package layout
 
@@ -146,8 +256,8 @@ results, and `sor_base.py` (outside the package) only reads files.
 | `shift.py` | One-body shift bounds, exact quadratic profiles and updates | `with_shift`, `shift_coefficients`, `optimal_shift` |
 | `partitions.py` | Partition intervals, source profiles, the inner solver | `optimize_partitions`, `partition_coefficients`, `with_partitions`, `partition_bounds` |
 | `gradients.py` | Pullbacks, fixed / fixed-z / relaxed gauge gradients, the evaluator | `GaugeEvaluator`, `relaxed_gauge_gradient`, `check_gauge_regularity`, `check_gauge_direction` |
-| `optimizers.py` | Exponential objective (gauge angles and, optionally, the Cholesky shift), solver-neutral parent, L-BFGS, GDM placeholder | `optimize_gauge`, `ExponentialGaugeObjective`, `LBFGSOptimizer`, `median_cholesky_shift` |
-| `io.py` | The QCSOR-ready HDF5 file (format `lafqmc-optimized-decomposition`, version 3; version 2 still loads) | `save_decomposition` |
+| `optimizers.py` | Exponential objective (gauge angles and, optionally, the Cholesky shift), solver-neutral parent, L-BFGS, GDM placeholder; factor bands | `optimize_gauge`, `ExponentialGaugeObjective`, `LBFGSOptimizer`, `median_cholesky_shift`, `band_tau2` |
+| `io.py` | The QCSOR-ready HDF5 file (format `lafqmc-optimized-decomposition`, version 4, physical or unit scale; versions 2 and 3 still load) | `save_decomposition` |
 
 `tests/` holds the test modules, the shared tolerance and the frozen
 reference; `docs/` holds the PDF and its source.
@@ -205,7 +315,7 @@ quartet leg is balanced by the RMS of its two spins' `lambda`, which equals
 The inner solver, the losses, the profiles and the gauge gradients accept
 shifted decompositions, and `optimize_gauge` can optimize the shift together
 with the gauge ("Optimizing the Cholesky shift" below). `save_decomposition`
-stores it (format version 3) and `QCSOR.from_file` loads it; see "Energies
+stores it (since format version 3) and `QCSOR.from_file` loads it; see "Energies
 after loading". `QCSOR.optimize_from_cholesky` takes
 `optimize_cholesky_shift="tied"` (the default) `| "split" | False` and
 `cholesky_shift=None | "median" | "zero" | array`. With optimization, that
@@ -513,7 +623,7 @@ numerical values.
 points at 1e-12, including 5-iteration L-BFGS trajectories. Do not
 regenerate the golden file; it is the yardstick.
 
-**Modules** (281 tests):
+**Modules** (336 tests):
 
 - **Exactness and finite differences.** `test_channels` checks exact
   Fock-space reconstruction for every policy, map and gauge.
@@ -537,12 +647,17 @@ regenerate the golden file; it is the yardstick.
   kernels with the step-3 loops (`tests/source_reference.py`) and covers the
   early regularity check and once-per-gauge work.
 - **Files and wrapper.** `test_io_sor` covers the file format,
-  `QCSOR.from_file`, truncation, walker energy and propagation.
+  `QCSOR.from_file` against a channel table built independently from the
+  optimizer's channel objects, truncation, the walker local energy and
+  same-seed propagation.
   `test_io_arrays` checks that the save builds no record objects and that
   files at the amplitude limits load. `test_wrapper` covers the options of
   `QCSOR.optimize_from_cholesky` and that it builds `eri` from `chol`.
-  `test_make_shift` checks `QCSOR.make_shift` in Fock space: the bare form
-  it optimizes `mu` for, and the `h'` form and `E0` it returns.
+  `test_make_shift` checks the make_shift route (`from_cholesky` with the
+  median Cholesky shift and `one_body_shift="optimal"`) in Fock space: the
+  bare form it optimizes `mu` for, the shifted form with `E_c`, Λ and the
+  channels, that `E0` is left alone, and that a per-factor `tau2` gets the
+  same `mu` and the channels of the two-step route.
 - **Cholesky shifts.** `test_cholesky_shift` checks the shifted forward model:
   Fock-space exactness for every policy and map with tied and split shifts,
   zero shifts against today's decomposition, a tied shift against shifted
@@ -564,12 +679,43 @@ regenerate the golden file; it is the yardstick.
   `x`, the cache and stopping norms, every `optimize_gauge` mode (theta-only
   runs unchanged), exactness of the result, and `near_zero_eigenvalues` with
   a shift.
+- **Per-factor tau2.** `test_factor_tau2` checks that a uniform array is
+  bitwise the scalar; Fock-space exactness for every policy, map and shift
+  form; the mode-space losses against the dense sums; that the weighted loss
+  and one-body shift do not depend on `tau2` and the raw loss is affine in
+  each `tau2[g]`; intervals per factor; finite differences of every gradient
+  for both losses, with active bounds in the relaxed solve; public functions
+  against the evaluator; `band_tau2`; format 4 files and version 3 files; the
+  wrapper's `dt2` options; and `fixed_gauge_commutator_loss` with a
+  per-vector `dt2` against the legacy `make_shift` + `decompose_h2(dt array)`
+  route.
+- **Unit scale.** `test_unit_scale` checks unit decompositions (tables,
+  amplitudes against physical ones, exactness, kicks above 1, refused raw
+  loss and amplitude settings); intervals equal to the cap and the recorded
+  limits; the relaxed unit solution against the physical one; finite
+  differences of every gradient with the default and a binding cap; public
+  functions; the evaluator's default and `with_tau2` round trips;
+  `optimize_gauge`; unit files loaded with a `tau2` against files saved at
+  that `tau2`, the error for `|d| >= 1`, rescaling physical and version 3
+  files at load; and the wrapper's `dt2=None` default, `max_abs_t`, the
+  positional call and its validation.
+- **Choosing tau2 at load.** `test_suggest_tau2` checks `suggest_tau2`'s
+  report (M against the decomposition's table, B, the weights) for unit and
+  physical files; `from_file(max_amplitude=)` per factor and as one value
+  (largest `|d|`, equality with `tau2=` of the suggestion, the same terms
+  from a unit and a physical file, exactness); that only kept terms count,
+  with a truncated factor taking the largest `tau2` of the others; the
+  validation and the `iprint` table; and the wrapper's file end to end.
 
-The four walker subtests that used to fail (`SingleDet.build` iterates
-`hamiltonian.h1` per spin) pass since `from_file` sets a per-spin `h1`.
+The walker tests use the walkers of the `sor_base` rewrite:
+`trial.build(ham)`, `walkers.build(trial)` and `walkers.propagate(ixs)` with
+the channels drawn from `walkers.channels.prob`. They skip when the LAFQMC
+walker modules are not importable, and the HDF5 tests skip without h5py.
 
-The walker tests skip when the LAFQMC walker modules are not importable,
-and the HDF5 tests skip without h5py.
+`test_reference_golden.py::PackageGoldenTests::test_molecules` fails for
+H2/cc-pVDZ and LiH/STO-3G (`fixed/loss`, relative differences of about 2e-5
+and 6e-5). It already failed at `f0eda69`, before the `sor_base` rewrite,
+and is not caused by it.
 
 ## Performance and memory
 
@@ -604,6 +750,17 @@ to be applied blockwise, or fewer Cholesky vectors used.
 
 ## Changes from the previous README
 
+- **`sor_base` rewrite** (force-bias roadmap FB1–FB9, December 2026). `QCSOR`
+  holds flat channel tables (`kind`, `bix`, `spin`, `mode`, `d`, `a_raw`, with
+  `basis_host`, `chol_ell`, `chol_lam` and `eps_minus_mu`) instead of
+  `SizeGroup` objects. `make_shift`, `decompose_h1`/`decompose_h2` and
+  `parse_decomposition` are gone: `QCSOR.from_cholesky` builds native
+  decompositions, and `from_file`'s `parse=False` only skips the sector and
+  weight checks. The LAFQMC walkers and driver read the tables directly, and
+  the file tests use them. FB9 carries steps 15–17 into the rewritten
+  `from_file`: format 4 files, `tau2=` or `max_amplitude=` at load,
+  `per_factor`, `ham.tau2`, `suggest_tau2` and `Tau2Suggestion`. After FB9,
+  `one_body_shift="optimal"` also takes a per-factor `tau2`.
 - **Imports.** There are no package-level imports; import from the
   submodules. The old module names (`prepare`, `validation`, `objective`,
   `derivatives`, `outer`, `solvers.*`) are gone.
@@ -644,3 +801,32 @@ to be applied blockwise, or fewer Cholesky vectors used.
   is built from `docs/build_documentation.py` (the `docs/build/` sources the
   previous README named were never in the repository). `benchmark.py` gains
   `--cholesky-shift`.
+- **Per-factor tau2 (step 15).** `tau2` may be an `(r,)` array, one value per
+  rotated factor, throughout the package, in `QCSOR.optimize_from_cholesky`
+  (also `dt2="band"` with `max_amplitude`) and in
+  `QCSOR.fixed_gauge_commutator_loss`. A scalar runs bitwise the earlier
+  arithmetic. New helpers: `channels.tau2_value`,
+  `optimizers.factor_bands` and `optimizers.band_tau2`;
+  `TwoBodyDecomposition.factor_tau2` and `uniform_tau2`;
+  `GaugeEvaluator.with_tau2`.
+- **File format 4.** A `tau2` dataset `(r,)` and the attributes
+  `uniform_tau2` and `amplitude_scale` (`"physical"`; reserved for a later
+  unit-scale format, which this reader refuses). The `tau2` attribute is
+  written only when `tau2` is uniform. Versions 2 and 3 still load.
+- **`test_make_shift`** follows `make_shift`'s third return value, `facs`.
+- **Unit scale (step 16).** `tau2=None` is the default of `GaugeEvaluator`,
+  `build_fixed_decomposition`, `build_two_body_channels` and
+  `QCSOR.optimize_from_cholesky` (whose signature is now
+  `(h1e, chol, nelecs, dt1, dt2=None, source=None, *, ...)`, with `source`
+  required, and gains `max_abs_t=`). It optimizes the weighted loss at unit
+  scale with `|t| <= 1`. `InnerOptions.max_abs_t` and the `max_abs_t` of
+  `fixed_z`, `normalized_partition_gradient` and `partition_bounds` default
+  to `None` (30 physical, 1 unit); `amplitude_bound` defaults to `None`
+  (1.0 physical). Unit-scale files have `amplitude_scale="unit"`, and
+  `QCSOR.from_file(tau2=)` rescales any file's two-body terms on load and sets
+  `ham.tau2`.
+- **Choosing tau2 at load (step 17).** `QCSOR.from_file(max_amplitude=c,
+  per_factor=True)` and `sor_base.suggest_tau2` (`QCSOR.suggest_tau2`,
+  returning a `Tau2Suggestion`) set `tau2_g = c^2 / M_g^2` from the kept
+  terms. The `|d| < 1` check on load now skips terms that the truncation
+  drops.

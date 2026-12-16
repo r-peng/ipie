@@ -1,4 +1,4 @@
-"""Step 12: saving Cholesky-shifted decompositions (format version 3) and loading them with QCSOR.
+"""Step 12: saving Cholesky-shifted decompositions (format version 3, now 4) and loading them with QCSOR.
 
 A shifted decomposition is stored with its shifted channels, per-spin one-body
 bases (the eigenbases of h_s = h + sum_g (m_g - mu[g,s]) L_g), the shift, the
@@ -39,9 +39,11 @@ from ipie.hamiltonians.optimize_cholesky.tests.test_io_sor import (
     HAVE_WALKERS,
     assert_same_qcsor,
     assert_same_terms_per_key,
+    built_walkers,
     file_attrs,
     random_walkers,
     reference_qcsor,
+    same_seed_walk,
     sector_basis,
     sector_lambda,
     sor_green_function,
@@ -55,9 +57,6 @@ if HAVE_H5PY:
     from ipie.hamiltonians.optimize_cholesky.io import FORMAT, FORMAT_VERSION, save_decomposition
 if HAVE_SOR:
     from ipie.hamiltonians.sor_base import QCSOR
-if HAVE_WALKERS:
-    from ipie.trial_wavefunction.lafqmc_single_det import SingleDet
-    from ipie.walkers.lafqmc_uhf_walkers import UHFWalkers
 
 SECTORS = ((2, 1), (1, 1), (2, 0), (2, 2))
 KINDS = ("tied", "split")
@@ -153,7 +152,7 @@ class ShiftedFileTests(unittest.TestCase):
         QCSOR.from_file(path, nelec=(2, 1))
         with self.assertRaisesRegex(ValueError, "only on the sector"):
             QCSOR.from_file(path, nelec=(1, 2))
-        QCSOR.from_file(path, nelec=(1, 2), parse=False)        # unparsed: no sector yet
+        QCSOR.from_file(path, nelec=(1, 2), parse=False)        # parse=False skips the sector check
         unshifted = self.saved(build(problem, gauge, None), name="plain.h5")
         QCSOR.from_file(unshifted, nelec=(1, 2))                 # hybrid without a shift: any sector
 
@@ -197,12 +196,7 @@ class ShiftedWalkerTests(unittest.TestCase):
                 h, eri, nelec = problem.data.h1, problem.data.eri, problem.nelec
                 n, (na, nb), nw = h.shape[0], nelec, 3
                 psi, phi = random_walkers(rng, n, nelec, nw)
-                trial = SingleDet(psi, nelec, n)
-                trial.build(ham)
-                walkers = UHFWalkers(phi[0], na, nb, n, nw, None)
-                walkers.phi = phi.copy()
-                walkers.compute_S(trial, set_buff=True)
-                eloc, _, _ = walkers.local_energy(ham, trial)
+                eloc, _, _ = built_walkers(ham, psi, phi, nelec).local_energy()
                 basis, basis_map = sector_basis(n, nelec)
                 H = physical2MB(h, eri, basis, basis_map)
                 left = slater2MB(uhf_spin_orbitals(psi, na, n), basis)
@@ -219,20 +213,11 @@ class ShiftedWalkerTests(unittest.TestCase):
                 n, nelec, nw = problem.data.nbasis, (2, 1), 6
                 psi, phi0 = random_walkers(np.random.default_rng(1), n, nelec, nw)
                 path = save_decomposition(os.path.join(self.tmp.name, "p.h5"), decomposition, overwrite=True)
-                out = []
-                for ham in (reference_qcsor(decomposition, h=problem.data.h1), QCSOR.from_file(path, thresh=None)):
-                    trial = SingleDet(psi, nelec, n)
-                    trial.build(ham)
-                    walkers = UHFWalkers(phi0[0], *nelec, n, nw, None)
-                    walkers.phi = phi0.copy()
-                    walkers.compute_S(trial, set_buff=True)
-                    sampler, b = np.random.default_rng(7), np.ones(nw)
-                    for _ in range(20):
-                        ham.parse_samples(sampler.choice(ham.nterms, size=nw, p=np.asarray(ham.a)))
-                        b = walkers.update_walkers(ham, trial, b=b)
-                    out.append((walkers.phi.copy(), b.copy(), walkers.local_energy(ham, trial)[0]))
+                out = [same_seed_walk(ham, psi, phi0, nelec, 20)
+                       for ham in (reference_qcsor(decomposition, h=problem.data.h1), QCSOR.from_file(path, thresh=None))]
                 for x, y in zip(*out):
                     np.testing.assert_allclose(x, y, rtol=1e-12, atol=1e-14)
+                self.assertGreater(np.max(np.abs(out[0][1] - 1.)), 1e-3)   # the walk moved the weights
 
 
 @unittest.skipUnless(HAVE_H5PY and HAVE_SOR, "h5py and ipie.hamiltonians.sor_base are required")
@@ -243,13 +228,19 @@ class VersionTests(unittest.TestCase):
 
     @staticmethod
     def as_version_2(path):
-        """Rewrite an unshifted version 3 file in the version 2 layout: one (n,n) h1_X, no shift attributes."""
+        """Rewrite an unshifted, uniform-tau2 file in the version 2 layout.
+
+        One (n,n) h1_X, no shift attributes, and tau2 only as the attribute
+        (no format-4 tau2 dataset, uniform_tau2 or amplitude_scale).
+        """
         with h5py.File(path, "r+") as f:
             X = f["h1_X"][()]
-            assert np.all(X == X[0]) and not bool(f.attrs["has_cholesky_shift"])
+            assert np.all(X == X[0]) and not bool(f.attrs["has_cholesky_shift"]) and bool(f.attrs["uniform_tau2"])
             del f["h1_X"]
             f.create_dataset("h1_X", data=X[0])
-            for name in ("has_cholesky_shift", "cholesky_shift", "cholesky_energy"):
+            del f["tau2"]
+            for name in ("has_cholesky_shift", "cholesky_shift", "cholesky_energy", "uniform_tau2",
+                         "amplitude_scale"):
                 del f.attrs[name]
             f.attrs["format_version"] = 2
 

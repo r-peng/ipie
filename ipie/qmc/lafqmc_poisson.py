@@ -40,7 +40,15 @@ from ipie.walkers.pop_controller_custom import PopController
 from ipie.qmc.lafqmc import LAFQMC 
    
 class PLAFQMC(LAFQMC):
-    """AFQMC driver for zero temperature open ended random walk.
+    """LAFQMC with Poisson-distributed event counts (continuous imaginary time).
+
+    Each propagation interval of imaginary time tau draws a Poisson number of events per walker,
+    with mean rate * norm * tau (norm = walkers.channels.norm, the sum of the channel weights); each
+    event draws one channel from walkers.channels.prob and multiplies the weight by its ratio / rate,
+    and the interval ends with exp(tau ((rate - 1) norm + E_shift)). With sum_i a_i U_i =
+    Lambda - (H - E0) on the sector, the walk projects with exp(-tau (H - E0 - (Lambda - norm) - E_shift)):
+    exact, up to the constant Lambda - norm (the shift constants mu.N + E_c), which only rescales all
+    weights. Force bias off only (force-bias roadmap FB8: the walkers' FB4/FB5 interface).
 
     Parameters
     ----------
@@ -275,9 +283,10 @@ class PLAFQMC(LAFQMC):
 
         start = time.time()
         iprint = 1 if comm.rank==0 else 0
+        if self.force_bias is not None:
+            raise NotImplementedError("Poisson LAFQMC is implemented for the force-bias-off walk only.")
         self.walkers.reortho(None)
-        self.trial.build(self.hamiltonian,conjugate=(not importance_sample))
-        self.walkers.build(self.hamiltonian,self.trial,importance=importance_sample)
+        self.prepare(verbose=(comm.rank==0))          # trial.build, walkers.build, walk constants
         if comm.rank==0:
             print('preprocess time=',time.time()-start)
 
@@ -399,37 +408,13 @@ class PLAFQMC(LAFQMC):
             #self.tstep += time.time() - start_step
 
     def poisson_tau_from_pop_control_freq(self, pop_control_freq):
-        lambda_tot = float(to_host(self.hamiltonian.Lambda[-1]))
-        if lambda_tot <= 0.0:
-            raise ValueError("hamiltonian.Lambda[-1] must be positive.")
-        return float(pop_control_freq) / lambda_tot
-
-    def parse_walker_samples(self, ixs, walkers=None):
-        if walkers is None:
-            self.hamiltonian.parse_samples(to_host(ixs))
-            return
-
-        ixs = numpy.atleast_1d(to_host(ixs))
-        walkers = numpy.atleast_1d(to_host(walkers))
-        if ixs.size != walkers.size:
-            raise ValueError("Number of samples must match number of walker indices.")
-
-        w_dict = dict()
-        i_dict = dict()
-        for walker, ix in zip(walkers, ixs):
-            key, i = self.hamiltonian.ix2key[int(ix)]
-            if key not in w_dict:
-                w_dict[key] = []
-            w_dict[key].append(int(walker))
-            if key not in i_dict:
-                i_dict[key] = []
-            i_dict[key].append(i)
-
-        self.hamiltonian.samples = dict()
-        for key in w_dict:
-            w = xp.asarray(w_dict[key], dtype=xp.int64)
-            i = xp.asarray(i_dict[key], dtype=xp.int64)
-            self.hamiltonian.samples[key] = {'w':w,'i':i}
+        """Imaginary time of one propagation interval: pop_control_freq / norm, so that an
+        interval holds pop_control_freq events on average at rate 1 (norm = sum of the channel
+        weights, walkers.channels.norm)."""
+        norm = float(self.walkers.channels.norm)
+        if norm <= 0.0:
+            raise ValueError("the channel weights must sum to a positive norm.")
+        return float(pop_control_freq) / norm
 
     def propagate_walkers(
         self,
@@ -458,12 +443,21 @@ class PLAFQMC(LAFQMC):
 
         if constraint_path:
             xp.clip(b, a_min=0.0, a_max=None, out=b)  
-        self.walkers.weight *= b 
+        with numpy.errstate(over='ignore',invalid='ignore'):
+            self.walkers.weight *= b
+        overflow = numpy.flatnonzero(~numpy.isfinite(self.walkers.weight))
+        if overflow.size:                          # as LAFQMC.propagate_walkers: remove, do not stop
+            self.walkers.remove_nonfinite(overflow)
         #print(f'term_label={kixs[0]},weight multiplier={b[0]},accumulated weight={self.walkers.weight[0]},ovlp={1./self.walkers.Sa[0,0,0]}')
         synchronize()
 
     def propagate_walkers_bare_poisson(self, tau, rate=1.0, energy_shift=0.0):
-        nterms = self.hamiltonian.nterms
+        """One interval of imaginary time tau for every walker: (b, event counts). Walkers with
+        weight 0 (removed) are not propagated and get b = 1 times the end factor."""
+        channels = self.walkers.channels
+        if channels.force_bias:
+            raise NotImplementedError("Poisson LAFQMC is implemented for the force-bias-off walk only.")
+        nterms = channels.n
         nw = self.walkers.nwalkers
         tau = float(tau)
         rate = float(rate)
@@ -473,28 +467,26 @@ class PLAFQMC(LAFQMC):
         if rate <= 0.0:
             raise ValueError("rate must be positive.")
 
-        p = self.hamiltonian.a.copy()
-        if bool(to_host(xp.any(p < 0.0))):
-            raise ValueError("Bare Poisson sampling requires non-negative hamiltonian.a.")
-        p /= p.sum()
-        event_weight = self.hamiltonian.a / (rate * p)
+        p = numpy.asarray(channels.prob, dtype=numpy.float64)
+        norm = float(channels.norm)
+        # weight / (norm p): 1 for the draws a_i / sum a, kept general for other proposals.
+        event_weight = numpy.asarray(channels.weight, dtype=numpy.float64) / (rate * norm * p)
 
-        lambda_tot = float(to_host(self.hamiltonian.Lambda[-1]))
-        mean_count = rate * lambda_tot * tau
+        mean_count = rate * norm * tau
         counts = xp.random.poisson(mean_count, size=nw)
         max_count = int(to_host(counts).max()) if nw > 0 else 0
+        live = numpy.asarray(to_host(self.walkers.weight)) != 0.0
 
-        b = xp.ones(nw, dtype=self.hamiltonian.a.dtype)
+        b = numpy.ones(nw, dtype=numpy.float64)
         for event in range(max_count):
-            active = xp.nonzero(counts > event)[0]
+            active = numpy.flatnonzero((numpy.asarray(to_host(counts)) > event) & live)
             if active.size == 0:
                 continue
-            ixs = xp.random.choice(nterms, size=active.size, p=p, replace=True)
+            ixs = numpy.asarray(to_host(xp.random.choice(nterms, size=active.size, p=p, replace=True)))
             b[active] = b[active] * event_weight[ixs]
-            self.hamiltonian.parse_samples(to_host(ixs), to_host(active))
-            b = self.walkers.update_walkers(self.hamiltonian,self.trial,b=b)
+            b[active] = b[active] * self.walkers.propagate(ixs, walkers=active)
 
-        end_factor = math.exp(tau * ((rate - 1.0) * lambda_tot + energy_shift))
+        end_factor = math.exp(tau * ((rate - 1.0) * norm + energy_shift))
         #print('max count=',max_count,'end factor=',end_factor)
         b *= end_factor
         return b,counts

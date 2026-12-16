@@ -55,7 +55,9 @@ from .channels import (
     positive_scale,
     shift_pair,
     source_eigenvalues,
+    source_log_tau2,
     split_cholesky_shift,
+    two_body_scale,
 )
 from .shift import check_one_body_shift, one_body_limit_value, shift_bounds, shift_coefficients
 
@@ -410,7 +412,7 @@ def _amplitude_pullback(two,g_amplitude,options,checked=False):
         gell = _interleaved((flat_p,flat_q),(common/ell_p,common/ell_q),size=r*n)
     else:
         # Direct derivatives also cover a simple zero eigenvalue.
-        half_log_tau = .5*math.log(two.tau2)
+        half_log_tau = .5*source_log_tau2(two.tau2,sources.bix)
         t = np.asarray(two.t,dtype=np.float64)
         gell = _interleaved((flat_p,flat_q),(gleft*np.exp(half_log_tau+t),-(gright*np.exp(half_log_tau-t))),
                             size=r*n)
@@ -458,7 +460,8 @@ def _leg_amplitude_pullback(two,g_amplitude,options,checked=False):
     gt = GA[:,0].sum(axis=1)-GA[:,1].sum(axis=1)
     values,used = leg_values(lam,sources),leg_usage(sources)
     t = np.asarray(two.t,dtype=np.float64)
-    exponent = .5*math.log(two.tau2)+np.stack([t,-t],axis=1)
+    half_log_tau = .5*source_log_tau2(two.tau2,sources.bix)
+    exponent = (half_log_tau if np.ndim(half_log_tau) == 0 else half_log_tau[:,None])+np.stack([t,-t],axis=1)
     balanced = two.partition == "balanced_log"
     if balanced:
         scale = _log_leg_scale(values,used)
@@ -544,7 +547,7 @@ def _leg_bound_pullback(two,gt,z,amplitude_limit,max_abs_t,options):
     _,r,n = lam.shape
     sources = two.sources
     log_rho = math.log(rho)
-    logs,_ = leg_log_bases(lam,sources,math.log(two.tau2),two.partition)
+    logs,_ = leg_log_bases(lam,sources,source_log_tau2(two.tau2,sources.bix),two.partition)
     top = np.max(logs,axis=2)
     lower_amp,upper_amp = top[:,1]-log_rho,log_rho-top[:,0]
     lower_weight,upper_weight,lower_on,upper_on = _bound_weights(gt,z,lower_amp,upper_amp,cap,options)
@@ -622,7 +625,7 @@ def _shift_wall(result):
 
 
 def _assemble(problem,decomposition,options,mode,*,bounds=None,amplitude_limit=None,
-              max_abs_t=30.,inner_result=None,loss_kind="weighted",check=True,regular=False,
+              max_abs_t=None,inner_result=None,loss_kind="weighted",check=True,regular=False,
               space=None,cholesky_gradient=None,wall=None):
     """Loss and gauge derivative; check=False trusts a GaugeEvaluator decomposition.
 
@@ -791,7 +794,7 @@ def _normalized_gradient(problem,decomposition,options,amplitude_limit,max_abs_t
 
 
 def normalized_partition_gradient(problem,decomposition,*,amplitude_limit=None,
-                                  max_abs_t=30.,options=None,loss_kind="weighted",
+                                  max_abs_t=None,options=None,loss_kind="weighted",
                                   cholesky_gradient=None):
     """Gauge derivative at fixed z in t=(lower+upper)/2+(upper-lower)*z/2.
 
@@ -878,6 +881,12 @@ def relaxed_gauge_gradient(problem,result,*,options=None,cholesky_gradient=None)
     return replace(derivative,mode="relaxed",inner_result=result)
 
 
+def _check_scale_and_loss(amplitude_bound,loss_kind):
+    if amplitude_bound is None and loss_kind == "raw":
+        raise ValueError("loss_kind='raw' depends on tau2: pass a physical tau2 (tau2=None, unit scale, "
+                         "supports only the weighted loss)")
+
+
 class GaugeEvaluator:
     """Reusable step-5 evaluator: exact tensors are validated before construction.
 
@@ -886,6 +895,15 @@ class GaugeEvaluator:
     loss_kind='weighted' (default) or 'raw' selects the objective for every
     method. shift=(mu_up, mu_down) (default zero) is the fixed one-body shift;
     a nonzero shift requires problem.nelec.
+    tau2: a positive scalar, or (r,) with one entry per rotated factor slot
+    (channels.tau2_value). The entries stay with the slots as the gauge
+    moves. The weighted loss does not depend on tau2 at fixed t; tau2 enters
+    it only through the amplitude box (the partition intervals). The raw
+    loss scales as tau2[g] tau2[h] for pairs of factors g, h.
+    tau2=None (the default) evaluates at unit scale: tau2 = 1 internally, no
+    amplitude box, t capped at |t| <= max_abs_t (default 1), weighted loss
+    only. A physical tau2 is chosen when the saved file is loaded
+    (QCSOR.from_file(tau2=)). amplitude_bound (default 1.0) needs a physical tau2.
     Select derivative computation with backend='numpy' (default). The reserved
     backend='pytorch' raises before initialization performs numerical work.
     fixed, fixed_z and relaxed run check_gauge_regularity right after the
@@ -908,19 +926,21 @@ class GaugeEvaluator:
     space.
     """
 
-    def __init__(self,problem,*,tau1,tau2,partition="balanced_log",amplitude_bound=1.,
+    def __init__(self,problem,*,tau1,tau2=None,partition="balanced_log",amplitude_bound=None,
                  options=None,backend="numpy",loss_kind="weighted",shift=None,cholesky_shift=None,
                  cholesky_gradient=None):
         self._backend = _resolve_derivative_backend(backend)
         if not isinstance(problem,PreparedProblem):
             raise TypeError("problem must be a PreparedProblem")
         self.problem = problem
-        self.tau2 = positive_scale(tau2,"tau2")
-        self.amplitude_bound = positive_scale(amplitude_bound,"amplitude_bound")
-        if self.amplitude_bound > 1 or partition not in ("balanced_log","anchored_log"):
+        self.tau2,self.amplitude_bound = two_body_scale(tau2,amplitude_bound,problem.data.nchol)
+        # The bound a later physical tau2 uses (with_tau2); 1.0 unless one was given.
+        self._physical_bound = 1. if self.amplitude_bound is None else self.amplitude_bound
+        if partition not in ("balanced_log","anchored_log"):
             raise ValueError("Expected a supported partition map and amplitude_bound<=1")
         self.partition = partition
         self.loss_kind = loss_kind_name(loss_kind)
+        _check_scale_and_loss(self.amplitude_bound,self.loss_kind)
         self.options = _gradient_options(options)
         self.sources = enumerate_sources(problem)
         # Default one-body channels at the engine's fixed shift (also the start for relaxation).
@@ -951,6 +971,26 @@ class GaugeEvaluator:
     def cholesky_gradient(self):
         """The requested Cholesky-shift gradient form: None (the shift's own), 'tied' or 'split'."""
         return self._cholesky_gradient
+
+    @property
+    def unit_scale(self):
+        """True when this evaluator works at unit scale (tau2=None)."""
+        return self.amplitude_bound is None
+
+    def with_tau2(self,tau2):
+        """A copy of this evaluator with two-body scale tau2 (scalar, (r,) per factor, or None).
+
+        None switches to unit scale (weighted loss only); a value switches to
+        a physical tau2 with the amplitude bound this evaluator was given
+        (1.0 by default). The copy shares the problem, the sources and the
+        one-body channels (which do not depend on tau2); this evaluator is
+        not changed.
+        """
+        other = copy.copy(self)
+        other.tau2,other.amplitude_bound = two_body_scale(
+            tau2,None if tau2 is None else self._physical_bound,self.problem.data.nchol)
+        _check_scale_and_loss(other.amplitude_bound,other.loss_kind)
+        return other
 
     def with_cholesky_shift(self,cholesky_shift):
         """A copy of this evaluator whose default Cholesky shift is cholesky_shift (None or zeros: none).
@@ -1077,7 +1117,7 @@ class GaugeEvaluator:
                                     self.partition,self.amplitude_bound,
                                     amplitude_limit=amplitude_limit,max_abs_t=max_abs_t)
 
-    def fixed_z(self,O=None,*,z=0.,amplitude_limit=None,max_abs_t=30.,shift=None,cholesky_shift=None):
+    def fixed_z(self,O=None,*,z=0.,amplitude_limit=None,max_abs_t=None,shift=None,cholesky_shift=None):
         """Evaluate a gauge at fixed normalized coordinates z in [-1,1] and fixed shifts."""
         mu = self._mu(cholesky_shift)
         gauge,system = self._trial(O,mu)

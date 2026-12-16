@@ -18,7 +18,7 @@ from .models import (
     OuterIteration,
     OuterOptimizationResult,
 )
-from .channels import check_cholesky_shift, cholesky_shift_array
+from .channels import check_cholesky_shift, cholesky_shift_array, positive_scale
 from .gradients import exponential_gauge_vjp, GaugeEvaluator
 from .partitions import _partition_limits, _readonly
 from .problem import exponential_gauge, _real_array, validate_gauge_state
@@ -322,6 +322,53 @@ def resolve_cholesky_shift(problem,start,O=None):
     mu = cholesky_shift_array(start,r,problem.policy)
     check_cholesky_shift(mu,problem.policy,problem.nelec)
     return np.zeros((r,2)) if mu is None else np.array(mu)
+
+
+def factor_bands(problem,O=None,cholesky_shift=None):
+    """B_g, the largest |lambda| of each rotated factor at the gauge O: shape (r,).
+
+    lambda = ell - mu[g, sigma] with the Cholesky shift cholesky_shift (None:
+    the unshifted ell; 'median', 'zero' or an (r,) / (r, 2) array as for
+    resolve_cholesky_shift, at O). The maximum runs over the spins the policy
+    uses (spin up only for aa_only). At t=0 the largest |d| of factor g's
+    channels is sqrt(tau2_g) B_g under either map (up to sqrt(2) times that for
+    a split shift under balanced_log); band_tau2 builds tau2 from it.
+    """
+    ell = factor_eigenvalues(problem,O)
+    if cholesky_shift is None:
+        return np.max(np.abs(ell),axis=1)
+    mu = resolve_cholesky_shift(problem,cholesky_shift,O)
+    lam = ell[None,:,:]-mu.T[:,:,None]
+    spins = [0] if problem.policy == "aa_only" else [0,1]
+    return np.max(np.abs(lam[spins]),axis=(0,2))
+
+
+def band_tau2(problem,max_amplitude,O=None,cholesky_shift=None):
+    """Per-factor tau2_g = max_amplitude^2/B_g^2, with B_g from factor_bands: shape (r,).
+
+    At t=0 every channel of factor g then has |d| <= max_amplitude, with
+    equality on the factor's largest band under anchored_log, and under
+    balanced_log for hybrid and ab_only (whose diagonal sources carry it;
+    aa_only has none, so its kicks stay below). QCSOR.make_shift's facs is
+    B_g at the identity gauge and median shift. Away from t=0 a leg can
+    exceed max_amplitude by e^|t|; the amplitude box (amplitude_limit) still
+    applies in the inner solve. A factor whose band is zero (below 1e-12 of the largest) has only
+    identity channels; it gets the largest tau2 of the others, so the
+    smallest weights. The values are attached to the rotated factor slots
+    and stay fixed during an optimization.
+    """
+    c = positive_scale(max_amplitude,"max_amplitude")
+    if not c < 1:
+        raise ValueError("max_amplitude must lie in (0, 1): it is the largest |d| at t=0")
+    bands = factor_bands(problem,O,cholesky_shift)
+    top = float(np.max(bands))
+    if not (np.isfinite(top) and top > 0):
+        raise ValueError("Every factor has a zero band; tau2 cannot be set from the bands")
+    live = bands > 1e-12*top
+    tau2 = np.empty_like(bands)
+    tau2[live] = c*c/(bands[live]*bands[live])
+    tau2[~live] = np.max(tau2[live])
+    return tau2
 
 
 def _shift_mode(value):

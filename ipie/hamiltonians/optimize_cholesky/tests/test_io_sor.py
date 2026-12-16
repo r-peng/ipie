@@ -2,24 +2,30 @@
 
 QCSOR.from_file(path, *, nelec=None, parse=True, thresh=1e-6, iprint=0) drops
 one-body channels with |eps_k - mu_s| < thresh and two-body channels with
-|W_ab| = |ell_a ell_b| < thresh; thresh=None loads every term (exact).
+|W_ab| = |ell_a ell_b| < thresh; thresh=None loads every term (exact). parse=False
+skips the sector and weight checks only; the tables are the same.
 
 The tests need h5py and ipie.hamiltonians.sor_base (ipie.utils); the walker tests
 also need the LAFQMC trial and walker modules (plum). Each group is skipped when
 its imports are unavailable. File metadata is read from the .h5 file directly.
 
 Two independent references are used:
-  * reference_qcsor rebuilds a QCSOR channel by channel with SizeGroup.add_term
-    (the previous per-channel loader), so the array-only file path is compared
-    with a construction that shares no layout code with io.py or from_file;
+  * reference_qcsor builds the flat channel table (force-bias roadmap FB1) row by
+    row from the optimizer's channel objects, with its own grouping by key
+    (basis index, spins) in order of first appearance, so the array-only file path
+    is compared with a construction that shares no layout code with io.py or
+    from_file (it shares only the QCSOR constructor);
   * filtered_decomposition removes channels from the optimizer's own channel
     objects, so truncation is checked against a selection made independently of
     the file arrays, and the truncated Hamiltonian is checked in Fock space.
 
 The structural comparisons (assert_same_qcsor, assert_same_terms_per_key) cover
-the terms, bases and h1/v0. The shift energy is tested separately
+the table (kind, basis index, spins, modes, amplitudes, weights, keys), the bases,
+the factor eigenvalues and h1/v0. The shift energy is tested separately
 (QCSORFromFileTests.test_lambda_and_E0_conventions and the Fock-space
-reconstructions), so a wrong one shows up there by name.
+reconstructions), so a wrong one shows up there by name. The walker tests use the
+FB4 walkers: trial.build(ham), walkers.build(trial), walkers.propagate(ixs) with the
+channels drawn from walkers.channels.prob.
 
 Conventions since e28eda6: on the (N_up, N_down) sector
 sum_i a_i U_i = Lambda I - H with Lambda = ham.denom + mu.N, where mu = ham.mu
@@ -67,7 +73,7 @@ except ImportError:  # pragma: no cover
     HAVE_H5PY = False
 
 try:
-    from ipie.hamiltonians.sor_base import QCSOR, SizeGroup, compute_total_commutativity
+    from ipie.hamiltonians.sor_base import QCSOR, ONE_BODY, SAME_SPIN, OPPOSITE_SPIN, compute_total_commutativity
     HAVE_SOR = True
 except ImportError:  # pragma: no cover
     HAVE_SOR = False
@@ -148,6 +154,26 @@ def random_walkers(rng, n, nelec, nw):
     return det(), np.array([det() for _ in range(nw)])
 
 
+def built_walkers(ham, psi, phi, nelec):
+    """FB4 UHF walkers phi (nw, n, N) bound to a UHF trial psi built on ham."""
+    n, (na, nb) = ham.nbasis, nelec
+    trial = SingleDet(psi, nelec, n)
+    trial.build(ham)
+    walkers = UHFWalkers(np.zeros((n, n)), na, nb, n, len(phi), None)
+    walkers.phi = np.array(phi, copy=True)
+    walkers.build(trial)
+    return walkers
+
+
+def same_seed_walk(ham, psi, phi0, nelec, steps, seed=7):
+    """steps channel draws from walkers.channels.prob with a fixed seed: (orbitals, prod b, E_L)."""
+    walkers = built_walkers(ham, psi, phi0, nelec)
+    sampler, b = np.random.default_rng(seed), np.ones(len(phi0))
+    for _ in range(steps):
+        b = b*walkers.propagate(sampler.choice(walkers.channels.n, size=len(phi0), p=walkers.channels.prob))
+    return walkers.phi.copy(), b, walkers.local_energy()[0]
+
+
 def shift_energy(shift, nelec):
     return shift[0]*nelec[0] + shift[1]*nelec[1]
 
@@ -167,7 +193,12 @@ def file_attrs(path):
 
 
 def reference_qcsor(decomposition, *, drop_identity=False, nelec=None, h=None):
-    """Per-channel QCSOR construction (the previous load_optimized), parsed.
+    """Per-channel QCSOR construction from the optimizer's channel objects.
+
+    One table row per channel object, grouped by key (basis index, spins) in the
+    order the keys first appear (one-body channels first, as in the file), in
+    insertion order within a key: the layout from_file must reproduce, built here
+    without io.py, from_file or sor_base's table builder.
 
     h: the bare one-body matrix for the (physical) energy integrals; by default
     it is rebuilt from an unshifted decomposition's h eigensystem. The h1 bases
@@ -175,48 +206,80 @@ def reference_qcsor(decomposition, *, drop_identity=False, nelec=None, h=None):
     """
     one, two = decomposition.one_body, decomposition.two_body
     gauge = two.gauge
-    n = np.shape(gauge.chol)[1]
-    ham = QCSOR(n, decomp_type=POLICY_TO_DECOMP_TYPE[two.policy])
-    sg = SizeGroup()
-    for g in range(gauge.chol.shape[0]):
-        ell = np.array(gauge.eigenvalues[g])
-        sg.add_basis(np.array(gauge.X[g]), np.outer(ell, ell), "thc", isometry=True)
-    shift = tuple(one.shift)
+    r, n = np.shape(gauge.chol)[:2]
+    bases = [np.array(gauge.X[g]) for g in range(r)]
+    shift = tuple(float(x) for x in one.shift)
     # h1 bases follow the policy (as in the file), even if every one-body channel was filtered out.
     spins = (0,) if two.policy == "aa_only" else (0, 1)
     X = {s: np.array(one.spin_X(s)) for s in spins}
     eps = {s: np.array(one.spin_eigenvalues(s)) for s in spins}
+    eps_minus_mu = []
     if len(spins) == 1 or (np.array_equal(X[0], X[1]) and np.array_equal(eps[0], eps[1]) and shift[0] == shift[1]):
-        sg.add_basis(X[spins[0]], eps[spins[0]] - shift[spins[0]], "h1")
-        h1_bix = {s: sg.get_basis_index() for s in spins}
+        bases.append(X[spins[0]])
+        eps_minus_mu.append(eps[spins[0]] - shift[spins[0]])
+        h1_bix = {s: r for s in spins}
     else:
         h1_bix = {}
-        for s in spins:
-            sg.add_basis(X[s].copy(), eps[s] - shift[s], "h1")
-            h1_bix[s] = sg.get_basis_index()
+        for i, s in enumerate(spins):
+            bases.append(X[s].copy())
+            eps_minus_mu.append(eps[s] - shift[s])
+            h1_bix[s] = r + i
+    groups = {}                                          # key -> rows; a dict keeps first appearance
+
+    def add(key, kind, modes, d, a):
+        groups.setdefault(key, []).append((kind, modes, d, a))
+
     for c in one.channels:
         if not (drop_identity and c.d == 0.):
-            sg.add_term(h1_bix[c.spin], [c.spin], float(c.a_i), [int(c.mode)], [float(c.d)])
+            add((h1_bix[c.spin], (int(c.spin),)), ONE_BODY, (int(c.mode), -1), (float(c.d), np.nan), float(c.a_i))
     for c in two.channels:
         if drop_identity and c.d[0] == 0. and c.d[1] == 0.:
             continue
         (sl, sr), (pl, pr), (dl, dr) = c.spins, c.modes, c.d
-        if sl == sr or (sl, sr) == (0, 1):
-            sg.add_2body_term(int(c.bix), (sl, sr), float(c.a_i), [int(pl), int(pr)], [float(dl), float(dr)])
-        else:
-            sg.add_2body_term(int(c.bix), (0, 1), float(c.a_i), [int(pr), int(pl)], [float(dr), float(dl)])
-    ham.size_groups[n] = sg
+        if not (sl == sr or (sl, sr) == (0, 1)):         # a (1, 0) pair is stored with its legs swapped
+            (sl, sr), (pl, pr), (dl, dr) = (sr, sl), (pr, pl), (dr, dl)
+        add((int(c.bix), (int(sl), int(sr))), SAME_SPIN if sl == sr else OPPOSITE_SPIN,
+            (int(pl), int(pr)), (float(dl), float(dr)), float(c.a_i))
+    keys = list(groups)
+    rows = [(kid, key, row) for kid, key in enumerate(keys) for row in groups[key]]
+    table = {
+        "kind": np.array([row[0] for _, _, row in rows], dtype=np.int64),
+        "bix": np.array([key[0] for _, key, _ in rows], dtype=np.int64),
+        "spin": np.array([(key[1] + (-1,))[:2] for _, key, _ in rows], dtype=np.int64).reshape(-1, 2),
+        "mode": np.array([row[1] for _, _, row in rows], dtype=np.int64).reshape(-1, 2),
+        "d": np.array([row[2] for _, _, row in rows], dtype=np.float64).reshape(-1, 2),
+        "a_raw": np.array([row[3] for _, _, row in rows], dtype=np.float64),
+        "key_id": np.array([kid for kid, _, _ in rows], dtype=np.int64),
+        "keys": keys,
+        "max_dropped": 0.,
+    }
     if h is None:
         if two.cholesky_shift is not None:
             raise ValueError("pass the bare h of a decomposition with a Cholesky shift")
         X1, e1 = np.array(one.X), np.array(one.eigenvalues)
         h = (X1*e1) @ X1.T
     L2 = np.einsum("gpr,grq->pq", np.asarray(gauge.chol), np.asarray(gauge.chol))
-    ham.h1 = np.stack([h - .5*L2, h - .5*L2])
-    ham.v0 = np.tile(.5*L2[None], (2, 1, 1))
-    ham.mu = np.array(shift)
-    ham.parse_decomposition(two.nelec if nelec is None else nelec)
-    return ham
+    h_sigma = np.stack([(X[s]*eps[s]) @ X[s].T for s in (spins if len(spins) == 2 else spins*2)])
+    nelec = two.nelec if nelec is None else nelec
+    mu_chol = decomposition.cholesky_shift
+    return QCSOR(n, table=table, basis=np.array(bases), basis_kind=["factor"]*r + ["one_body"]*len(eps_minus_mu),
+                 eps_minus_mu=eps_minus_mu, h1=np.stack([h - .5*L2, h - .5*L2]), v0=np.tile(.5*L2[None], (2, 1, 1)),
+                 h_sigma=h_sigma, h_eff=h_sigma, mu=shift, nelec=None if nelec is None else tuple(nelec),
+                 decomp_type=POLICY_TO_DECOMP_TYPE[two.policy], tau1=one.tau1, tau2=two.tau2, thresh=None,
+                 chol_ell=np.array(gauge.eigenvalues), chol_lam=np.array(two.spin_eigenvalues),
+                 cholesky_shift=mu_chol, cholesky_energy=0. if mu_chol is None else decomposition.cholesky_energy)
+
+
+def rows_by_key(ham):
+    """{key: global indices of its channels, in order} for a QCSOR's flat table."""
+    return {key: np.flatnonzero(ham._key_id == kid) for kid, key in enumerate(ham._keys)}
+
+
+def assert_same_amplitudes(label, new, ref):
+    """Amplitudes (n, 2), nan where a channel has no second leg: same nan pattern, values to 1e-12."""
+    np.testing.assert_array_equal(np.isnan(new), np.isnan(ref), err_msg=label)
+    finite = ~np.isnan(ref)
+    assert_close(new[finite], ref[finite], label=label)
 
 
 def filtered_decomposition(decomposition, keep_one, keep_two):
@@ -272,45 +335,42 @@ class TemporaryFiles:
 
 
 def assert_same_qcsor(test, ref, new):
-    """The same terms in the same global order, bases, h1 and v0 (Lambda is tested separately).
+    """The same channels in the same global order, bases, eigenvalues, h1 and v0 (Lambda is
+    tested separately).
 
-    Layout (term order, keys, modes, global indices, dtypes, shapes) is compared
-    exactly; weights, amplitudes, bases and integrals to the 1e-12 standard.
+    Layout (kinds, basis indices, spins, modes, keys, key of every channel, dtypes,
+    shapes) is compared exactly; weights, amplitudes, bases and integrals to the
+    1e-12 standard.
     """
     test.assertEqual(ref.nterms, new.nterms)
-    assert_close(new.a, ref.a, label="a")
+    assert_close(np.asarray(new.a), np.asarray(ref.a), label="a")
+    assert_close(new.a_raw, ref.a_raw, label="a_raw")
     assert_close(float(new.denom), float(ref.denom), label="denom")
-    np.testing.assert_array_equal(ref.E1_ixs, new.E1_ixs)
-    np.testing.assert_array_equal(ref.E2_ixs, new.E2_ixs)
-    test.assertEqual(ref.ix2key, new.ix2key)
+    for name in ("kind", "bix", "spin", "mode", "_key_id"):
+        x, y = getattr(ref, name), getattr(new, name)
+        test.assertEqual((x.dtype, x.shape), (y.dtype, y.shape), name)
+        np.testing.assert_array_equal(x, y, err_msg=name)
+    test.assertEqual(ref._keys, new._keys)
+    test.assertEqual((ref.d.dtype, ref.d.shape), (new.d.dtype, new.d.shape))
+    assert_same_amplitudes("d", new.d, ref.d)
     assert_close(np.asarray(new.h1), np.asarray(ref.h1), label="h1")
     assert_close(new.v0, ref.v0, label="v0")
-    test.assertEqual(list(ref.size_groups), list(new.size_groups))
-    for key in ref.size_groups:
-        a, b = ref.size_groups[key], new.size_groups[key]
-        assert_close(b.basis, a.basis, label="basis")
-        test.assertEqual(a.integral_tags, b.integral_tags)
-        test.assertEqual(a.overlaps, b.overlaps)
-        for x, y in zip(a.integrals, b.integrals):
-            assert_close(y, x, label="integrals")
-        test.assertEqual(list(a.term_info), list(b.term_info))
-        for term_key in a.term_info:
-            for name in ("p", "d", "ix"):
-                x, y = a.term_info[term_key][name], b.term_info[term_key][name]
-                test.assertEqual((x.dtype, x.shape), (y.dtype, y.shape))
-                if name == "d":
-                    assert_close(y, x, label=f"d{term_key}")
-                else:
-                    np.testing.assert_array_equal(x, y)
+    test.assertEqual(ref.basis_kind, new.basis_kind)
+    assert_close(new.basis_host, ref.basis_host, label="basis")
+    test.assertEqual(len(ref.eps_minus_mu), len(new.eps_minus_mu))
+    for x, y in zip(ref.eps_minus_mu, new.eps_minus_mu):
+        assert_close(y, x, label="eps - mu")
+    assert_close(new.chol_ell, ref.chol_ell, label="chol_ell")
+    assert_close(new.chol_lam, ref.chol_lam, label="chol_lam")
     for ix in range(ref.nterms):
-        for u, v in zip(ref.get_rotation_matrix(ix), new.get_rotation_matrix(ix)):
+        for u, v in zip(ref.rotation_matrix(ix), new.rotation_matrix(ix)):
             test.assertEqual(u is None, v is None)
             if u is not None:
                 assert_close(v, u, label=f"rotation {ix}")
 
 
 def assert_same_terms_per_key(test, ref, new):
-    """Same bases and the same terms under every key, in the same order within a key.
+    """Same bases and the same channels under every key, in the same order within a key.
 
     The order of the keys themselves may differ: truncation keeps the file's key
     order, whereas a reference built from filtered channels orders keys by their
@@ -319,25 +379,20 @@ def assert_same_terms_per_key(test, ref, new):
     test.assertEqual(ref.nterms, new.nterms)
     assert_close(float(new.denom), float(ref.denom), label="denom")
     assert_close(np.asarray(new.h1), np.asarray(ref.h1), label="h1")
-    (size_key,) = ref.size_groups
-    test.assertEqual(list(new.size_groups), [size_key])
-    sr, sn = ref.size_groups[size_key], new.size_groups[size_key]
-    assert_close(sn.basis, sr.basis, label="basis")
-    test.assertEqual(sr.integral_tags, sn.integral_tags)
-    test.assertEqual(set(sr.term_info), set(sn.term_info))
-    for key in sr.term_info:
-        for name in ("p", "d"):
-            x, y = sr.term_info[key][name], sn.term_info[key][name]
-            test.assertEqual((x.dtype, x.shape), (y.dtype, y.shape))
-            if name == "d":
-                assert_close(y, x, label=f"d{key}")
-            else:
-                np.testing.assert_array_equal(x, y)
-        np.testing.assert_allclose(np.asarray(new.a)[sn.term_info[key]["ix"]],
-                                   np.asarray(ref.a)[sr.term_info[key]["ix"]], rtol=1e-14, atol=0)
-    for ix in range(new.nterms):  # every global index points back to itself
-        _, term_key, i = new.ix2key[ix]
-        test.assertEqual(int(sn.term_info[term_key]["ix"][i]), ix)
+    test.assertEqual(ref.basis_kind, new.basis_kind)
+    assert_close(new.basis_host, ref.basis_host, label="basis")
+    rows_ref, rows_new = rows_by_key(ref), rows_by_key(new)
+    test.assertEqual(set(rows_ref), set(rows_new))
+    for key, ir in rows_ref.items():
+        i_new = rows_new[key]
+        test.assertEqual(ir.size, i_new.size, f"channels under {key}")
+        np.testing.assert_array_equal(ref.kind[ir], new.kind[i_new])
+        np.testing.assert_array_equal(ref.mode[ir], new.mode[i_new])
+        assert_same_amplitudes(f"d{key}", new.d[i_new], ref.d[ir])
+        np.testing.assert_allclose(np.asarray(new.a)[i_new], np.asarray(ref.a)[ir], rtol=1e-14, atol=0)
+    for ix in range(new.nterms):  # every channel sits under its own (basis index, spins)
+        spins = tuple(int(s) for s in new.spin[ix] if s >= 0)
+        test.assertEqual(new._keys[new._key_id[ix]], (int(new.bix[ix]), spins))
 
 
 def check_truncated_hamiltonian(ham, problem, kept, dropped, nelec):
@@ -375,9 +430,7 @@ class FileFormatTests(TemporaryFiles, unittest.TestCase):
                     with h5py.File(path, "r") as f:
                         np.testing.assert_array_equal(f["provenance/t"][()], decomposition.two_body.t)
                     ham = QCSOR.from_file(path, parse=False, thresh=None)
-                    n = decomposition.one_body.X.shape[0]
-                    stored = sum(len(info["a"]) for info in ham.size_groups[n].term_info.values())
-                    self.assertEqual(stored, decomposition.nterms)
+                    self.assertEqual(ham.nterms, decomposition.nterms)
 
     def test_outer_result_provenance(self):
         h, eri, chol = example_tensors()
@@ -541,27 +594,26 @@ class QCSORFromFileTests(TemporaryFiles, unittest.TestCase):
                 for spin in (0, 1):
                     np.testing.assert_allclose(np.asarray(ham.h1)[spin], h - .5*L2, atol=1e-13)
                     np.testing.assert_allclose(np.asarray(ham.h1)[spin] + ham.v0[spin], h, atol=1e-13)
-                sg = ham.size_groups[h.shape[0]]
                 gauge = decomposition.two_body.gauge
                 r = gauge.chol.shape[0]
-                for g in range(r):
-                    assert_close(sg.integrals[g], np.outer(gauge.eigenvalues[g], gauge.eigenvalues[g]),
-                                 label=f"integrals {g}")
-                    self.assertIsNone(sg.overlaps[g])
-                self.assertEqual(sg.integral_tags, ["thc"]*r + ["h1"]*expected)
-                for i, s in zip(range(r, r + expected), (0, 1)):
-                    np.testing.assert_allclose(sg.integrals[i], decomposition.one_body.eigenvalues - shift[s])
+                for g in range(r):                    # the factors' eigensystems; W_g = ell_g ell_g^T
+                    assert_close(ham.chol_ell[g], gauge.eigenvalues[g], label=f"ell {g}")
+                    assert_close(ham.basis_host[g], gauge.X[g], label=f"X {g}")
+                self.assertEqual(ham.basis_kind, ["factor"]*r + ["one_body"]*expected)
+                self.assertEqual(len(ham.eps_minus_mu), expected)
+                for i, s in zip(range(expected), (0, 1)):
+                    np.testing.assert_allclose(ham.eps_minus_mu[i], decomposition.one_body.eigenvalues - shift[s])
 
     def test_sector_checks(self):
-        _, decomposition = shifted_fixture((2, 1), (.05, -.03))
-        unparsed = QCSOR.from_file(self.saved(decomposition), parse=False, thresh=None)
-        self.assertFalse(hasattr(unparsed, "a"))
-        _, ab = shifted_fixture((1, 1), (.1, .02))
-        with self.assertRaises(ValueError):
-            QCSOR.from_file(self.saved(ab, name="ab.h5"), nelec=(2, 1), thresh=None)
-        _, aa = shifted_fixture((2, 0), (.04, 0.))
-        with self.assertRaises(ValueError):
-            QCSOR.from_file(self.saved(aa, name="aa.h5"), nelec=(2, 1), thresh=None)
+        """ab_only and aa_only files are exact only on their sectors; parse=False skips the check."""
+        for nelec, shift, name in (((1, 1), (.1, .02), "ab.h5"), ((2, 0), (.04, 0.), "aa.h5")):
+            with self.subTest(nelec=nelec):
+                _, decomposition = shifted_fixture(nelec, shift)
+                path = self.saved(decomposition, name=name)
+                with self.assertRaises(ValueError):
+                    QCSOR.from_file(path, nelec=(2, 1), thresh=None)
+                unchecked = QCSOR.from_file(path, nelec=(2, 1), parse=False, thresh=None)
+                self.assertEqual(unchecked.nterms, decomposition.nterms)
 
     @unittest.skipUnless(HAVE_WALKERS, "LAFQMC trial/walker modules are not importable")
     def test_walker_local_energy_matches_the_exact_mixed_estimator(self):
@@ -573,12 +625,7 @@ class QCSORFromFileTests(TemporaryFiles, unittest.TestCase):
                 h, eri = problem.data.h1, problem.data.eri
                 n, (na, nb), nw = h.shape[0], nelec, 3
                 psi, phi = random_walkers(rng, n, nelec, nw)
-                trial = SingleDet(psi, nelec, n)
-                trial.build(ham)
-                walkers = UHFWalkers(phi[0], na, nb, n, nw, None)
-                walkers.phi = phi.copy()
-                walkers.compute_S(trial, set_buff=True)
-                eloc, _, _ = walkers.local_energy(ham, trial)
+                eloc, _, _ = built_walkers(ham, psi, phi, nelec).local_energy()
                 basis, basis_map = sector_basis(n, nelec)
                 H = physical2MB(h, eri, basis, basis_map)
                 left = slater2MB(uhf_spin_orbitals(psi, na, n), basis)
@@ -592,21 +639,12 @@ class QCSORFromFileTests(TemporaryFiles, unittest.TestCase):
         _, decomposition = shifted_fixture((2, 1), (.05, -.03))
         n, nelec, nw = 3, (2, 1), 6
         psi, phi0 = random_walkers(np.random.default_rng(1), n, nelec, nw)
-        out = []
-        for ham in (reference_qcsor(decomposition),
-                    QCSOR.from_file(self.saved(decomposition), nelec=nelec, thresh=None)):
-            trial = SingleDet(psi, nelec, n)
-            trial.build(ham)
-            walkers = UHFWalkers(phi0[0], *nelec, n, nw, None)
-            walkers.phi = phi0.copy()
-            walkers.compute_S(trial, set_buff=True)
-            sampler, b = np.random.default_rng(7), np.ones(nw)
-            for _ in range(20):
-                ham.parse_samples(sampler.choice(ham.nterms, size=nw, p=np.asarray(ham.a)))
-                b = walkers.update_walkers(ham, trial, b=b)
-            out.append((walkers.phi.copy(), b.copy(), walkers.local_energy(ham, trial)[0]))
+        out = [same_seed_walk(ham, psi, phi0, nelec, 20)
+               for ham in (reference_qcsor(decomposition),
+                           QCSOR.from_file(self.saved(decomposition), nelec=nelec, thresh=None))]
         for x, y in zip(*out):
             np.testing.assert_array_equal(x, y)
+        self.assertGreater(np.max(np.abs(out[0][1] - 1.)), 1e-3)          # the walk moved the weights
 
 
 # --------------------------------------------------------------------------- loading, truncated
@@ -666,12 +704,11 @@ class TruncationTests(TemporaryFiles, unittest.TestCase):
         # A threshold that keeps some orbital for one spin and drops it for the other.
         thresh = next(t for t in candidates if np.any((shifted[0] >= t) != (shifted[1] >= t)))
         ham = QCSOR.from_file(self.saved(decomposition), thresh=thresh, nelec=(2, 1))
-        sg = ham.size_groups[eps_k.size]
         r = decomposition.two_body.gauge.chol.shape[0]
         for spin, bix in ((0, r), (1, r + 1)):  # unequal mu: one h1 basis per spin
-            key = (bix, (spin,))
-            modes = sg.term_info[key]["p"].ravel() if key in sg.term_info else np.zeros(0)
-            np.testing.assert_array_equal(np.sort(modes), np.flatnonzero(shifted[spin] >= thresh))
+            rows = (ham.kind == ONE_BODY) & (ham.bix == bix)
+            np.testing.assert_array_equal(ham.spin[rows, 0], spin)
+            np.testing.assert_array_equal(np.sort(ham.mode[rows, 0]), np.flatnonzero(shifted[spin] >= thresh))
         kept, _ = split_by_threshold(decomposition, thresh)
         assert_same_terms_per_key(self, reference_qcsor(kept, nelec=(2, 1)), ham)
 
@@ -692,8 +729,8 @@ class TruncationTests(TemporaryFiles, unittest.TestCase):
         # Every one-body term below thresh, some two-body terms above it.
         thresh = 0.5*(max(one) + min(w for w in two if w > max(one)))
         ham = QCSOR.from_file(self.saved(decomposition), nelec=(2, 1), thresh=thresh)
-        self.assertEqual(ham.E1_ixs.size, 0)
-        self.assertGreater(ham.E2_ixs.size, 0)
+        self.assertEqual(np.count_nonzero(ham.kind == ONE_BODY), 0)
+        self.assertGreater(np.count_nonzero(ham.kind != ONE_BODY), 0)
         check_truncated_hamiltonian(ham, problem, *split_by_threshold(decomposition, thresh), (2, 1))
 
         problem, decomposition = unequal_shift_fixture()
@@ -701,22 +738,22 @@ class TruncationTests(TemporaryFiles, unittest.TestCase):
         # Every two-body term below thresh, some one-body terms above it.
         thresh = 0.5*(max(two) + min(e for e in one if e > max(two)))
         ham = QCSOR.from_file(self.saved(decomposition, name="u.h5"), nelec=(2, 1), thresh=thresh)
-        self.assertEqual(ham.E2_ixs.size, 0)
-        self.assertGreater(ham.E1_ixs.size, 0)
+        self.assertEqual(np.count_nonzero(ham.kind != ONE_BODY), 0)
+        self.assertGreater(np.count_nonzero(ham.kind == ONE_BODY), 0)
         check_truncated_hamiltonian(ham, problem, *split_by_threshold(decomposition, thresh), (2, 1))
 
         with self.assertRaises(ValueError):
             QCSOR.from_file(self.saved(decomposition, name="v.h5"), nelec=(2, 1), thresh=1e9)
 
-    def test_parse_false_then_parse(self):
+    def test_parse_false_loads_the_same_tables(self):
+        """parse=False skips only the checks (there is no separate parse step since FB1)."""
         _, decomposition = shifted_fixture((2, 1), (.05, -.03))
         thresh = threshold_between(sum(all_magnitudes(decomposition), []), .5)
         path = self.saved(decomposition)
         parsed = QCSOR.from_file(path, nelec=(2, 1), thresh=thresh)
         unparsed = QCSOR.from_file(path, parse=False, thresh=thresh)
-        self.assertFalse(hasattr(unparsed, "a"))
-        unparsed.parse_decomposition((2, 1))
         assert_same_qcsor(self, parsed, unparsed)
+        self.assertEqual(parsed.Lambda, unparsed.Lambda)
 
     @unittest.skipUnless(HAVE_WALKERS, "LAFQMC trial/walker modules are not importable")
     def test_local_energy_is_unchanged_and_propagation_runs(self):
@@ -728,29 +765,13 @@ class TruncationTests(TemporaryFiles, unittest.TestCase):
         self.assertLess(truncated.nterms, full.nterms)
         n, nelec, nw = 3, (2, 1), 4
         psi, phi = random_walkers(np.random.default_rng(5), n, nelec, nw)
-        energies = []
-        for ham in (full, truncated):
-            trial = SingleDet(psi, nelec, n)
-            trial.build(ham)
-            walkers = UHFWalkers(phi[0], *nelec, n, nw, None)
-            walkers.phi = phi.copy()
-            walkers.compute_S(trial, set_buff=True)
-            energies.append(walkers.local_energy(ham, trial)[0])
+        energies = [built_walkers(ham, psi, phi, nelec).local_energy()[0] for ham in (full, truncated)]
         # h1, v0 and the W integrals are not truncated: the estimator still measures the full H.
         np.testing.assert_allclose(energies[1], energies[0], rtol=1e-12, atol=1e-14)
 
-        trial = SingleDet(psi, nelec, n)
-        trial.build(truncated)
-        walkers = UHFWalkers(phi[0], *nelec, n, nw, None)
-        walkers.phi = phi.copy()
-        walkers.compute_S(trial, set_buff=True)
-        sampler, b = np.random.default_rng(3), np.ones(nw)
-        for _ in range(30):
-            sample = sampler.choice(truncated.nterms, size=nw, p=np.asarray(truncated.a))
-            truncated.parse_samples(sample)
-            b = walkers.update_walkers(truncated, trial, b=b)
+        _, b, eloc = same_seed_walk(truncated, psi, phi, nelec, 30, seed=3)
         self.assertTrue(np.all(np.isfinite(b)))
-        self.assertTrue(np.all(np.isfinite(walkers.local_energy(truncated, trial)[0])))
+        self.assertTrue(np.all(np.isfinite(eloc)))
 
 
 if __name__ == "__main__":

@@ -191,6 +191,13 @@ def channel_legs(table):
     return ~same, same & ~repeated, repeated
 
 
+def check_loss_scale(decomposition, loss_kind):
+    """Refuse the raw loss on a unit-scale decomposition: it depends on tau2, which is not set there."""
+    if loss_kind == "raw" and getattr(decomposition.two_body, "unit_scale", False):
+        raise ValueError("The raw loss depends on tau2; a unit-scale decomposition (tau2=None) supports "
+                         "only loss_kind='weighted', which does not")
+
+
 def channel_loads(decomposition, loss_kind, space=None):
     """(q, O) of every channel of the decomposition (any channel list).
 
@@ -198,6 +205,7 @@ def channel_loads(decomposition, loss_kind, space=None):
     off-diagonal loads with zero diagonal, or None if there are none.
     """
     loss_kind = loss_kind_name(loss_kind)
+    check_loss_scale(decomposition, loss_kind)
     one, two = decomposition.one_body.table, decomposition.two_body.table
     r, n, _ = decomposition.two_body.gauge.X.shape
     N = (r+1)*n

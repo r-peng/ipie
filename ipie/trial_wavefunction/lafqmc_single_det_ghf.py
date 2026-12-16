@@ -1,10 +1,17 @@
+"""GHF single-determinant trial for LAFQMC: one (2M, N) determinant whose spin blocks share a
+frame (see lafqmc_single_det for the conventions and the kernels)."""
 import numpy
+
 from ipie.trial_wavefunction.lafqmc_single_det import SingleDet,compute_density
 from ipie.utils.backend import arraylib as xp
 from ipie.utils.mpi import MPIHandler
 
+np = numpy
+
 # class for GHF trial
 class SingleDetGHF(SingleDet):
+
+    frame = 'ghf'
 
     def __init__(self, wavefunction, num_elec, num_basis, handler=MPIHandler(), verbose=False):
         assert isinstance(wavefunction, numpy.ndarray)
@@ -20,6 +27,18 @@ class SingleDetGHF(SingleDet):
     def get_psi(self):
         nb = self.nbasis
         return [self.psi[:nb],self.psi[nb:]]
+
+    def spin_blocks(self):
+        return self.get_psi()
+
+    def trial_greens(self):
+        B = np.concatenate(self.B_spin,axis=0)
+        S = np.linalg.inv(B.T@B)
+        return [(b@S)[None] for b in self.B_spin]
+
+    def half_greens(self,C,S):
+        """G_s = C_s S from walker orbitals C_s (w, M, N) in this trial's frame and S = (B^T C)^-1."""
+        return [np.einsum('wpi,wij->wpj',C[s],S) for s in (0,1)]
 
     def compute_density(self,s,X=None,diag=True,backend='numpy'):
         if backend=='numpy':
@@ -57,4 +76,4 @@ class SingleDetGHF(SingleDet):
             rho = XDX[nb2:,nb2:]
         if diag:
             rho = xp_.diag(rho)
-        return rho 
+        return rho

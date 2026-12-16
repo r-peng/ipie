@@ -37,10 +37,10 @@ def evaluator(nelec, partition="balanced_log"):
 
 
 def file_amplitudes(ham):
-    """Every stored amplitude of a loaded QCSOR, one- and two-body."""
-    values = [np.asarray(info["d"]).reshape(-1)
-              for group in ham.size_groups.values() for info in group.term_info.values()]
-    return np.concatenate(values)
+    """Every stored amplitude of a loaded QCSOR, one- and two-body (the flat table's d; a
+    single-mode channel has nan for its missing second leg)."""
+    d = np.asarray(ham.d).reshape(-1)
+    return d[~np.isnan(d)]
 
 
 @unittest.skipUnless(HAVE_H5PY, "h5py is required to write and read decomposition files")
