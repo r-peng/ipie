@@ -139,7 +139,7 @@ def _pair_coefficients(g,inv_sqrt_tau,uniform):
     """The f0eda69 _get_coeffs, vectorized: (coeff, dp, dq) with coeff*dp*dq = -g.
 
     coefficient: weight a^2 per pair (a = 1/sqrt(tau)), |dp| = |dq| = sqrt(|g| tau);
-    rotation: weight |g| a^2, |dp| = |dq| = sqrt(tau). dp < 0; dq has the sign of g.
+    amplitude: weight |g| a^2, |dp| = |dq| = sqrt(tau). dp < 0; dq has the sign of g.
     """
     g = np.asarray(g,dtype=np.float64)
     sqrt_g = np.sqrt(np.fabs(g))
@@ -219,7 +219,7 @@ def _check_amplitudes(d,what,limit=1.):
 
 def _one_body_channels(table,h_eff,mu,tau1,spins,uniform,thresh,bix0,bases,eps_minus_mu):
     """Eigenbases of h_eff[s] (one shared basis if the spins agree) and their channels
-    d = -(eps - mu_s) tau1, weight 1/tau1 (coefficient) or |eps - mu_s|/tau1 (rotation)."""
+    d = -(eps - mu_s) tau1, weight 1/tau1 (coefficient) or |eps - mu_s|/tau1 (amplitude)."""
     shared = len(spins)==1 or (np.array_equal(h_eff[spins[0]],h_eff[spins[1]]) and mu[spins[0]]==mu[spins[1]])
     if shared:
         eps,X = np.linalg.eigh(h_eff[spins[0]])
@@ -237,7 +237,7 @@ def _one_body_channels(table,h_eff,mu,tau1,spins,uniform,thresh,bix0,bases,eps_m
             spectra[s] = (eps,X)
     for s in spins:
         e = spectra[s][0]-mu[s]
-        keep = _keep(e,thresh,drop_zero=(uniform=='rotation'))
+        keep = _keep(e,thresh,drop_zero=(uniform=='amplitude'))
         e = e[keep]
         if uniform=='coefficient':
             a = np.full(e.size,1./tau1)
@@ -700,21 +700,21 @@ def _factor_channels(table,g,lam,tau,decomp_type,uniform,thresh):
     split = not np.array_equal(lam[0],lam[1])
     if decomp_type!='aa_only':
         gd = lam[0]*lam[1]
-        keep = _keep(gd,thresh,drop_zero=(uniform=='rotation'))
+        keep = _keep(gd,thresh,drop_zero=(uniform=='amplitude'))
         table.note_dropped(gd[~keep])
         diag = np.flatnonzero(keep)
         _two_branch(table,g,(0,1),np.stack([diag,diag],axis=1),gd[keep],a,uniform)
     p,q = np.triu_indices(M,1)
     if decomp_type=='aa_only':
         gpq = lam[0,p]*lam[0,q]
-        keep = _keep(gpq,thresh,drop_zero=(uniform=='rotation'))
+        keep = _keep(gpq,thresh,drop_zero=(uniform=='amplitude'))
         table.note_dropped(gpq[~keep])
         _two_branch(table,g,(0,0),np.stack([p[keep],q[keep]],axis=1),gpq[keep],a,uniform)
         return
     if decomp_type=='ab_only':
         g_pq,g_qp = lam[0,p]*lam[1,q],lam[0,q]*lam[1,p]
-        keep = _keep(np.maximum(np.abs(g_pq),np.abs(g_qp)),thresh,drop_zero=(uniform=='rotation'))
-        if uniform=='rotation' and split:
+        keep = _keep(np.maximum(np.abs(g_pq),np.abs(g_qp)),thresh,drop_zero=(uniform=='amplitude'))
+        if uniform=='amplitude' and split:
             keep &= (g_pq!=0.)&(g_qp!=0.)
         table.note_dropped(np.concatenate([g_pq[~keep],g_qp[~keep]]))
         n = int(np.count_nonzero(keep))
@@ -728,14 +728,14 @@ def _factor_channels(table,g,lam,tau,decomp_type,uniform,thresh):
     # hybrid: one spin quartet per pair p<q.
     if not split:
         gpq = lam[0,p]*lam[0,q]
-        keep = _keep(gpq,thresh,drop_zero=(uniform=='rotation'))
+        keep = _keep(gpq,thresh,drop_zero=(uniform=='amplitude'))
         table.note_dropped(gpq[~keep])
         p,q,gpq = p[keep],q[keep],gpq[keep]
         coeff,dp,dq = _pair_coefficients(gpq,a,uniform)
         dP,dQ = np.stack([dp,dp]),np.stack([dq,dq])          # (spin, pair)
     else:
         if uniform!='coefficient':
-            raise ValueError("uniform='rotation' with a split Cholesky shift is not exact for spin quartets; "
+            raise ValueError("uniform='amplitude' with a split Cholesky shift is not exact for spin quartets; "
                              "use 'coefficient' or a tied shift")
         # The largest |lambda_ps lambda_qt| over the four spin pairs decides for the whole quartet.
         size = np.max(np.abs(lam[:,None,p]*lam[None,:,q]),axis=(0,1))
@@ -800,9 +800,9 @@ class QCSOR(SumOfRotationBase):
     """Cholesky decompositions: native (from_cholesky) or optimized-gauge files (from_file)."""
 
     @classmethod
-    def from_cholesky(cls,h1e,chol,nelec=None,tau1=0.1,tau2=0.05,*,policy='auto',uniform='coefficient',
-                      cholesky_shift=None,one_body_shift=None,diagonal='fold',tau_kappa=None,thresh=1e-6,
-                      E0=0.,iprint=0):
+    def from_cholesky(cls,h1e,chol,nelec=None,tau1=0.1,tau2=0.05,*,policy='auto',uniform_two_body='amplitude',
+                      uniform_one_body='coefficient',cholesky_shift=None,one_body_shift=None,diagonal='fold',
+                      tau_kappa=None,thresh=1e-6,E0=0.,iprint=0):
         """Decompose H = sum h_pq E_pq + 1/2 sum (pr|qs) E_pr E_qs - normal ordering, (pr|qs) = sum_g L_gpr L_gqs.
 
         h1e: bare one-body matrix (M,M); chol: symmetric factors (r,M,M); nelec: (N_up, N_down),
@@ -812,7 +812,7 @@ class QCSOR(SumOfRotationBase):
                     ('hybrid'), 'ab_only' or 'aa_only'
         tau1, tau2  one-body and two-body steps; tau2 a scalar or one value per factor
         uniform     'coefficient': weight 1/tau per source, |d| ~ sqrt(|W| tau) (default);
-                    'rotation': weight |W|/tau, |d| = sqrt(tau)
+                    'amplitude': weight |W|/tau, |d| = sqrt(tau)
         cholesky_shift   None, 'median' (each factor's spectral median, tied), (r,) tied or (r,2)
                     per spin; the channels use lambda = ell - mu (module docstring)
         one_body_shift   None (zero), 'midpoint' (centre of each spin's one-body spectrum),
@@ -841,8 +841,10 @@ class QCSOR(SumOfRotationBase):
         decomp_type = _resolve_policy(policy,nelec)
         if nelec is not None:
             _check_sector(decomp_type,nelec)
-        if uniform not in ('coefficient','rotation'):
-            raise ValueError("uniform must be 'coefficient' or 'rotation'")
+        if uniform_two_body not in ('coefficient','amplitude'):
+            raise ValueError("uniform must be 'coefficient' or 'amplitude'")
+        if uniform_one_body not in ('coefficient','amplitude'):
+            raise ValueError("uniform_one_body must be 'coefficient' or 'amplitude'")
         if diagonal not in ('fold','kappa'):
             raise ValueError("diagonal must be 'fold' or 'kappa'")
         tau1 = _positive(tau1,'tau1')
@@ -863,7 +865,7 @@ class QCSOR(SumOfRotationBase):
         unfold = np.zeros((2,M,M))
         kappa_spins = (0,) if decomp_type=='aa_only' else (0,1)
         for g in range(r):
-            _factor_channels(table,g,lam[:,g,:],tau2[g],decomp_type,uniform,thresh)
+            _factor_channels(table,g,lam[:,g,:],tau2[g],decomp_type,uniform_two_body,thresh)
             if diagonal=='kappa':
                 unfold += _kappa_channels(table,g,X[g],lam[:,g,:],tau_kappa[g],kappa_spins,thresh)
         d2 = table.arrays()['d']
@@ -879,7 +881,7 @@ class QCSOR(SumOfRotationBase):
         shared = np.array_equal(h_eff[0],h_eff[1]) and mu1[0]==mu1[1]
         spins = (0,1) if (shared or decomp_type!='aa_only') else (0,)
         bases,eps_minus_mu = list(X),[]
-        _one_body_channels(table,h_eff,mu1,tau1,spins,uniform,thresh,r,bases,eps_minus_mu)
+        _one_body_channels(table,h_eff,mu1,tau1,spins,uniform_one_body,thresh,r,bases,eps_minus_mu)
 
         L2 = np.einsum('gpr,grq->pq',chol,chol)
         return cls(M,table=table,basis=np.array(bases),basis_kind=['factor']*r+['one_body']*len(eps_minus_mu),
@@ -1423,8 +1425,8 @@ class HubbardSOR(SumOfRotationBase):
             raise NotImplementedError('the Hubbard interaction has no same-spin part: aa_only is not available')
         if nelec is not None:
             _check_sector(decomp_type,nelec)
-        if uniform not in ('coefficient','rotation'):
-            raise ValueError("uniform must be 'coefficient' or 'rotation'")
+        if uniform not in ('coefficient','amplitude'):
+            raise ValueError("uniform must be 'coefficient' or 'amplitude'")
         U = float(U)
         tau1 = _positive(tau1,'tau1')
         tau2 = _positive(tau2,'tau2')
@@ -1432,7 +1434,7 @@ class HubbardSOR(SumOfRotationBase):
 
         table = _TermTable()
         g = np.full(M,U)
-        keep = _keep(g,thresh,drop_zero=(uniform=='rotation'))
+        keep = _keep(g,thresh,drop_zero=(uniform=='amplitude'))
         table.note_dropped(g[~keep])
         sites = np.flatnonzero(keep)
         _two_branch(table,0,(0,1),np.stack([sites,sites],axis=1),g[keep],1./np.sqrt(tau2),uniform)
